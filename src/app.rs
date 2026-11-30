@@ -18,6 +18,7 @@ pub(crate) fn execute(cli: Cli) -> Result<i32> {
         Action::List => {
             print_profiles(&roots)?;
         }
+        Action::Auth => crate::auth::overview(&roots),
         Action::Services => {
             let mut rows = Vec::new();
             for name in roots.names()? {
@@ -56,6 +57,11 @@ pub(crate) fn execute(cli: Cli) -> Result<i32> {
             );
         }
         Action::Run { name, args } => return run(&roots.profile(&name)?, args),
+        Action::Desktop {
+            name,
+            manual,
+            experimental_auto_add: _,
+        } => return crate::process::desktop(&roots.profile(&name)?, !manual),
         Action::Exec { name, args } => return exec(&roots.profile(&name)?, args),
         Action::Service { name, action } => {
             return crate::service::operate(&roots.profile(&name)?, action);

@@ -1,6 +1,8 @@
 mod app;
+mod auth;
 mod autostart;
 mod cli;
+mod desktop;
 mod output;
 mod process;
 mod profile;

@@ -51,6 +51,18 @@ pub(crate) fn print_table(headers: [&str; 2], rows: Vec<[String; 2]>) {
     print_output(&builder.build().with(Style::rounded()).to_string());
 }
 
+pub(crate) fn print_table_three(headers: [&str; 3], rows: Vec<[String; 3]>) {
+    if rows.is_empty() {
+        return;
+    }
+    let mut builder = Builder::default();
+    builder.push_record(headers);
+    for row in rows {
+        builder.push_record(row);
+    }
+    print_output(&builder.build().with(Style::rounded()).to_string());
+}
+
 pub(crate) fn print_services(rows: Vec<[String; 3]>) {
     if rows.is_empty() {
         print_output("No profiles found");

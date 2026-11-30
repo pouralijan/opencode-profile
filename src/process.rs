@@ -1,6 +1,7 @@
 use crate::profile::Profile;
 use anyhow::{bail, Context, Result};
 use std::fs;
+use std::io::{self, Write};
 use std::process::{Command, Stdio};
 
 fn server_position(args: &[String]) -> Result<Option<usize>> {
@@ -83,6 +84,52 @@ pub(crate) fn run(profile: &Profile, args: Vec<String>) -> Result<i32> {
     };
     command.args(args);
     launch(&mut command).context("Failed to launch opencode; is it installed and in PATH?")
+}
+
+pub(crate) fn desktop(profile: &Profile, experimental: bool) -> Result<i32> {
+    let (mut command, url) = crate::service::prepare_desktop(profile, experimental)?;
+    if experimental {
+        println!(
+            "Experimental Desktop 2.4.2 server added/updated for '{}'.",
+            profile.name
+        );
+        println!("Endpoint: {url}");
+        println!("Built-in/default server hidden in this private store; profile server visible. Select it manually; full isolation is not guaranteed.");
+        println!("Private version-pinned schema; plaintext service password stored with owner-only permissions.");
+    } else {
+        println!(
+            "Assisted Desktop launch for '{}'; attachment is manual.",
+            profile.name
+        );
+        println!("Endpoint: {url}");
+        println!("In Desktop: Settings > Servers > Add server.");
+        println!(
+            "Enter the endpoint above and the password from: {}",
+            profile.state.join("opencode/service.json").display()
+        );
+        println!("Then select the added server.");
+        println!(
+            "Desktop settings are separate; the profile environment does not guarantee attachment."
+        );
+    }
+    io::stdout().flush()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .context("Failed to launch opencode-desktop; install it and ensure it is in PATH")?;
+    // Reap if we remain alive, without delaying the short-lived launcher.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(0)
 }
 
 pub(crate) fn exec(profile: &Profile, args: Vec<String>) -> Result<i32> {

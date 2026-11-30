@@ -60,6 +60,7 @@ On Linux, disable any enabled autostart with `opencode-profile service NAME auto
 opencode-profile create hp
 opencode-profile list
 opencode-profile services
+opencode-profile auth
 opencode-profile show hp
 opencode-profile run hp -- auth login
 opencode-profile run hp
@@ -77,9 +78,11 @@ opencode-profile <COMMAND>
 | `list` | `list` | List profiles and directory readiness |
 | `show` | `show NAME` | Show profile paths and readiness |
 | `run` | `run NAME [-- OPENCODE_ARGS...]` | Start or reuse the profile's persistent service |
+| `desktop` | `desktop NAME [--manual]` | Version-pinned private server setup, or assisted launch |
 | `service` | `service NAME start\|status\|stop\|restart` | Manage a profile's service |
 | `service … autostart` | `service NAME autostart enable\|disable\|status` | Manage Linux systemd user autostart |
 | `services` | `services` | List runtime health and autostart status for all known profiles |
+| `auth` | `auth` | Credential-free configured authentication overview (not provider validation) |
 | `exec` | `exec NAME "COMMAND"` or `exec NAME -- PROGRAM ARG...` | Run a command in a profile environment |
 | `clone` | `clone SOURCE DESTINATION` | Copy safe display/model preferences into a new profile |
 | `remove` | `remove NAME [--yes]` | Delete all four profile directories |
@@ -89,6 +92,7 @@ opencode-profile <COMMAND>
 opencode-profile --help
 opencode-profile --version
 opencode-profile help run
+opencode-profile help auth
 opencode-profile help exec
 opencode-profile service hp --help
 opencode-profile remove --help
@@ -99,6 +103,27 @@ Use `help COMMAND` to inspect launcher help unambiguously. Use `--` after the pr
 Names must contain 1–64 ASCII letters, digits, hyphens, or underscores and start with a letter or digit. Paths are resolved from the invoking environment: `HOME` must be set and XDG homes must resolve to absolute paths.
 
 `create` always starts fresh and reads no existing configuration. `clone` copies only `$schema`, `theme`, `model`, and `small_model` string preferences from another `opencode-profile` profile. It does not copy plugins, commands, agents, other config keys, auth, data, or autostart units. Review and transfer any extra configuration yourself. `remove` disables and cleans up any owned autostart unit, then stops the profile's managed service before deleting config, data, state, and cache; failed cleanup, shutdown, or ownership checks preserve the profile directories. Without `--yes`, removal requires an interactive terminal and typing the profile name.
+
+### Authentication overview
+
+`opencode-profile auth` lists all profiles in sorted order, default OpenCode in
+the invoking environment, and separate Desktop local/default and selected-server
+rows. It uses OpenCode's `auth list --format json` interface, not auth/session
+files. Only validated integration IDs, allowlisted methods (`key`, `oauth`,
+`external`, `environment`), and configured/needs re-auth metadata are displayed.
+Empty results mean **none configured**, not unauthenticated.
+
+This intentionally starts or reuses each profile's owned, verified managed
+service; those services remain running afterward. Default OpenCode uses the
+invoking environment unchanged (overrides may affect its scope) and may start
+its own native default service. Desktop rows are unavailable because no
+supported overview interface is available; private Desktop state is not read.
+Missing executables, child failures, unsupported/malformed JSON, and individual
+profile failures yield generic unavailable rows while other scopes continue.
+Partial unavailability still exits 0. Raw child output/errors, credential IDs,
+labels, account names, environment variable names, status messages, URLs, and
+credentials are never displayed. This does **not** validate credentials with
+providers or claim live network authentication.
 
 ### Run OpenCode
 
@@ -111,6 +136,35 @@ opencode-profile run hp -- debug paths db
 ```
 
 Supported routes are the interactive root command; `run`, `mini`, `models`, `stats`, `api`, `reload`; `auth list|login|logout|export|import|switch`; `session list|delete|export|import`; and `debug paths`. Root options are restricted to the launcher's allowlist; unknown routes fail closed. The installed OpenCode version must support the selected route and its `--server` flag. `debug paths` and single-flag root help/version calls remain local and do not start services.
+
+### Desktop launch
+
+```sh
+opencode-profile desktop hp
+```
+
+Requires both `opencode` (with native service support) and `opencode-desktop` in `PATH`.
+By default, the experimental Linux Desktop **2.4.2** integration verifies the selected
+launcher/archive, adds or updates the profile server, and hides the built-in server
+in the profile-private store. Close Desktop first; existing stores are backed up.
+Select the added server manually. See the version-pinned integration details below.
+
+For unsupported builds or an already-open Desktop, use `opencode-profile desktop hp --manual`.
+This starts or reuses the owned, verified profile service, prints its endpoint, and launches
+Desktop with the profile environment. In Desktop, open **Settings > Servers > Add server**,
+enter that endpoint and the password from the printed profile-state
+`opencode/service.json` path, then **select the added server**. Treat that file as a secret.
+The launcher never prints the password or passes it in Desktop's environment, arguments,
+or URL; inherited `OPENCODE_PASSWORD` and `OPENCODE_SERVER_PASSWORD` are removed.
+
+Manual mode is **assisted, not automatic attachment**. Desktop settings are separate from CLI
+preferences, and the environment does not guarantee attachment or prevent Desktop from
+using another/default server. Manual mode modifies no private Desktop settings. No arguments or
+routing overrides are accepted. Startup or ownership failures prevent Desktop launch.
+The command returns successfully as soon as Desktop is spawned, without waiting for its
+exit status. Desktop's standard input, output, and error streams are disconnected, so its
+logs do not appear in the terminal. On Unix it also starts in a separate process group;
+this is not a full session detach. Closing Desktop leaves the profile service running.
 
 ### Persistent services
 
@@ -206,7 +260,7 @@ OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_ENABLE_EXA=1 opencode-p
 
 Profiles use `$XDG_CONFIG_HOME/opencode-profile/profiles/NAME` and `$XDG_DATA_HOME/opencode-profile/profiles/NAME`. State and cache use matching roots under `$XDG_STATE_HOME` and `$XDG_CACHE_HOME`. Defaults are `~/.config`, `~/.local/share`, `~/.local/state`, and `~/.cache`. Existing `opencode-multi` profiles are **not** detected, imported, or accessed automatically.
 
-`run`, service management, and `exec` set these child environment variables:
+`run`, `desktop`, service management, and `exec` set these child environment variables:
 
 | Variable | Value |
 | --- | --- |
@@ -253,3 +307,40 @@ cargo test --test cli autostart_
 ```
 
 Integration tests use temporary homes, fake OpenCode/systemctl executables, and local shell scripts; no provider account, real credentials, or live systemd user manager is needed. They cover help, tables, profile lifecycle, service reuse/separation, concurrent clients, safe removal, ownership failures, explicit attachment, autostart generation/cleanup/failures, and shell/direct `exec` behavior. Shell execution, fake services, and symlink tests are Unix-only; systemd tests are Linux-only.
+# Experimental Desktop auto-add
+
+`opencode-profile desktop NAME` defaults to an experimental,
+private, version-pinned Linux Desktop **2.4.2** schema. `--manual` opts out;
+`--experimental-auto-add` is a deprecated, hidden compatibility alias for the default.
+The selected PATH launcher
+must be the recognized shell wrapper invoking `electron44 /absolute/path/app.asar "$@"`.
+The archive's package metadata is checked without launching Desktop; unsupported
+versions/layouts fail before service startup. This check is not a security guarantee.
+
+Only the profile-private Desktop userData directory is used:
+`$XDG_CONFIG_HOME/opencode-profile/profiles/NAME/.xdg/ai.opencode.desktop`.
+Close Desktop first. Singleton markers (including stale/dangling ones) are refused,
+never deleted. The validated profile-private directory is tightened to 0700 before
+writing credentials (not recursively, and never the shared store). Unsafe paths, unknown formats,
+and simultaneous database/legacy seed are refused. Fresh stores receive a 0600
+legacy seed; Desktop imports it into `drafts.sqlite`. Existing databases require
+the external `sqlite3` executable on PATH. Only the verified 2.4.2 `state` schema is
+supported. An online SQLite backup (including WAL content) is created before
+mutation as `drafts.sqlite.backup-PID-N` inside the private store. Existing legacy
+seeds are similarly backed up as `opencode.global.dat.backup-PID-N`.
+
+The command adds the captured managed-service URL, or updates passwords on exact
+URL matches and clears their obsolete `authToken`. It hides the built-in/default
+server in this private store and unhides the captured HTTP server URL. Unrelated
+hidden flags are preserved; a malformed hidden map is refused. Other server/settings fields
+and rows are preserved. Old ports are not removed: ownership cannot be inferred.
+Backups contain plaintext credentials and are owner-only. To restore, stop Desktop
+and restore the backup using SQLite's restore facility (or the legacy seed backup);
+do not copy a live database or leave stale WAL files. No shared store is read.
+
+Manually select the added server; automatic selection and full isolation are
+**not** guaranteed. Hiding the built-in server does not stop its sidecar backend.
+Passwords are not printed or passed in Desktop argv/environment. The managed
+service survives Desktop exit. A synchronous Desktop spawn failure preserves the
+prepared store and backups for inspection/reopening.
+Only `--manual` skips private settings updates and launcher/archive verification.

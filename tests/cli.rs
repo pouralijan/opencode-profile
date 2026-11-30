@@ -3,6 +3,213 @@ use std::path::Path;
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn experimental_desktop_fresh_seed_and_fail_closed() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let home = TempDir::new().unwrap();
+    let home = home.path();
+    let path = install_fake_opencode(home);
+    let bin = home.join("bin");
+    let archive = bin.join("app.asar");
+    let write_archive = |version: &str| {
+        let package = serde_json::to_vec(&serde_json::json!({"version":version})).unwrap();
+        let index = serde_json::to_vec(&serde_json::json!({"files":{"package.json":{
+            "size":package.len(),"offset":"0"
+        }}}))
+        .unwrap();
+        let padded = (index.len() + 3) & !3;
+        let mut bytes = Vec::new();
+        for n in [
+            4u32,
+            (padded + 8) as u32,
+            (padded + 4) as u32,
+            index.len() as u32,
+        ] {
+            bytes.extend(n.to_le_bytes());
+        }
+        bytes.extend(index);
+        bytes.resize(16 + padded, 0);
+        bytes.extend(package);
+        fs::write(&archive, bytes).unwrap();
+    };
+    let launcher = bin.join("opencode-desktop");
+    fs::write(
+        &launcher,
+        format!("#!/bin/sh\nexec electron44 {} \"$@\"\n", archive.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let electron = bin.join("electron44");
+    fs::write(&electron, "#!/bin/sh\n[ -z \"${OPENCODE_PASSWORD:-}\" ] || exit 92\n[ -z \"${OPENCODE_SERVER_PASSWORD:-}\" ] || exit 93\nprintf launched > \"$HOME/desktop-$OPENCODE_PROFILE\"\nprintf CHILD-SECRET\n").unwrap();
+    fs::set_permissions(&electron, fs::Permissions::from_mode(0o755)).unwrap();
+    let run_path = |name: &str, search_path: &str| {
+        Command::new(env!("CARGO_BIN_EXE_opencode-profile"))
+            .args(["desktop", name])
+            .env("HOME", home)
+            .env("PATH", search_path)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("OPENCODE_PASSWORD", "inherited-secret")
+            .env("OPENCODE_SERVER_PASSWORD", "inherited-secret")
+            .output()
+            .unwrap()
+    };
+    let run = |name: &str| run_path(name, &path);
+    for name in ["a", "b", "bad"] {
+        assert!(invoke(home, &["create", name]).status.success());
+    }
+    write_archive("2.4.1");
+    let unsupported = run("bad");
+    assert!(!unsupported.status.success());
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("--manual"));
+    assert!(!config(home, "bad").join("service.json").exists());
+    fs::write(&archive, [0; 16]).unwrap();
+    assert!(!run("bad").status.success());
+    assert!(!config(home, "bad").join("service.json").exists());
+    write_archive("2.4.2");
+    let store = |name: &str| config(home, name).join(".xdg/ai.opencode.desktop");
+    fs::create_dir_all(store("bad").parent().unwrap()).unwrap();
+    symlink(home, store("bad")).unwrap();
+    assert!(!run("bad").status.success());
+    assert!(!config(home, "bad").join("service.json").exists());
+    fs::remove_file(store("bad")).unwrap();
+    fs::write(store("bad"), "do not read existing store").unwrap();
+    assert!(!run("bad").status.success());
+    fs::remove_file(store("bad")).unwrap();
+    fs::create_dir(store("bad")).unwrap();
+    fs::set_permissions(store("bad"), fs::Permissions::from_mode(0o755)).unwrap();
+    symlink(
+        home.join("missing-lock"),
+        store("bad").join("SingletonLock"),
+    )
+    .unwrap();
+    assert!(!run("bad").status.success());
+    assert!(!config(home, "bad").join("service.json").exists());
+    assert_eq!(
+        fs::metadata(store("bad")).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    fs::remove_file(store("bad").join("SingletonLock")).unwrap();
+    let sentinel = home.join("outside");
+    fs::write(&sentinel, "untouched").unwrap();
+    fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o644)).unwrap();
+    for name in ["drafts.sqlite", "opencode.global.dat", "drafts.sqlite-wal"] {
+        symlink(&sentinel, store("bad").join(name)).unwrap();
+        assert!(!run("bad").status.success());
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "untouched");
+        assert_eq!(
+            fs::metadata(&sentinel).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        fs::remove_file(store("bad").join(name)).unwrap();
+    }
+    fs::remove_dir(store("bad")).unwrap();
+    let xdg = config(home, "bad").join(".xdg");
+    fs::remove_dir(&xdg).unwrap();
+    symlink(home, &xdg).unwrap();
+    assert!(!run("bad").status.success());
+    assert!(!config(home, "bad").join("service.json").exists());
+    fs::remove_file(&xdg).unwrap();
+    fs::create_dir_all(store("bad")).unwrap();
+    fs::set_permissions(store("bad"), fs::Permissions::from_mode(0o700)).unwrap();
+    let db = store("bad").join("drafts.sqlite");
+    fs::write(&db, "missing-sqlite-sentinel").unwrap();
+    let missing_sqlite = run_path("bad", bin.to_str().unwrap());
+    assert!(!missing_sqlite.status.success());
+    assert!(String::from_utf8_lossy(&missing_sqlite.stderr).contains("sqlite3"));
+    assert_eq!(fs::read_to_string(&db).unwrap(), "missing-sqlite-sentinel");
+    assert!(!config(home, "bad").join("service.json").exists());
+    fs::remove_file(db).unwrap();
+    fs::remove_dir(store("bad")).unwrap();
+    fs::create_dir_all(state(home, "bad")).unwrap();
+    fs::write(state(home, "bad").join("fake-start-fail"), "").unwrap();
+    assert!(!run("bad").status.success());
+    assert!(!store("bad").exists());
+    fs::create_dir_all(store("a")).unwrap();
+    fs::set_permissions(store("a"), fs::Permissions::from_mode(0o755)).unwrap();
+    for name in ["a", "b"] {
+        let out = run(name);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("inherited-secret") && !stdout.contains("CHILD-SECRET"));
+        let seed = store(name).join("opencode.global.dat");
+        let outer: serde_json::Value = serde_json::from_slice(&fs::read(&seed).unwrap()).unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(outer["server"].as_str().unwrap()).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(
+            &fs::read(state(home, name).join("opencode/service.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(!stdout.contains(record["password"].as_str().unwrap()));
+        assert_eq!(
+            value,
+            serde_json::json!({"list":[{"type":"http","http":{"url":record["url"],"password":record["password"]}}],
+            "hidden":{"sidecar":true},"lastProjectID":{},"usedProjectIDs":{},"hostnames":{},"projects":{}})
+        );
+        assert_eq!(
+            fs::metadata(&seed).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(store(name)).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let mut outer = outer;
+        outer["unrelated"] = serde_json::json!({"preserved":true});
+        let mut legacy = value.clone();
+        legacy["hidden"] = serde_json::json!({"sidecar":false,"unrelated":true});
+        legacy["hidden"][record["url"].as_str().unwrap()] = serde_json::json!(true);
+        outer["server"] = serde_json::json!(serde_json::to_string(&legacy).unwrap());
+        fs::write(&seed, serde_json::to_vec(&outer).unwrap()).unwrap();
+        assert!(run(name).status.success());
+        let updated: serde_json::Value = serde_json::from_slice(&fs::read(&seed).unwrap()).unwrap();
+        legacy["hidden"] = serde_json::json!({"sidecar":true,"unrelated":true});
+        outer["server"] = serde_json::json!(serde_json::to_string(&legacy).unwrap());
+        assert_eq!(updated, outer);
+        assert!(fs::read_dir(store(name)).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("opencode.global.dat.backup-")));
+    }
+    // Wait only for the fake detached child, never for a real Desktop.
+    for _ in 0..100 {
+        if home.join("desktop-a").exists() && home.join("desktop-b").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(home.join("desktop-a").exists());
+    assert!(home.join("desktop-b").exists());
+    assert!(
+        fake_command(home, &path, &["desktop", "a", "--experimental-auto-add"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!fake_command(
+        home,
+        &path,
+        &["desktop", "a", "--manual", "--experimental-auto-add"]
+    )
+    .output()
+    .unwrap()
+    .status
+    .success());
+    fs::write(&launcher, "#!/bin/sh\nexit 0\n").unwrap();
+    let unsupported = run("bad");
+    assert!(!unsupported.status.success());
+    assert!(String::from_utf8_lossy(&unsupported.stderr).contains("--manual"));
+}
+
 fn invoke(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_opencode-profile"))
         .args(args)
@@ -71,6 +278,25 @@ if [ "${1:-}" = service ]; then
     esac
     exit 0
 fi
+if [ "${1:-}" = auth ] && [ "${2:-}" = list ] && [ "${FAKE_AUTH_OVERVIEW:-}" = 1 ]; then
+    shift 2
+    scope="${OPENCODE_PROFILE:-default}"
+    if [ "$scope" != default ]; then
+        [ "$#" = 4 ] && [ "$1" = --server ] || exit 81
+        [ "${OPENCODE_PASSWORD:-}" = fake ] || exit 82
+        [ "${OPENCODE_SERVER_PASSWORD:-}" = fake ] || exit 83
+        target=$(sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$record")
+        [ "$2" = "$target" ] || exit 84
+        printf '%s\n' "$2" >> "$XDG_STATE_HOME/fake-client-targets"
+        shift 2
+    fi
+    [ "$#" = 2 ] && [ "$1" = --format ] && [ "$2" = json ] || exit 85
+    printf '%s\n' "$scope" >> "$HOME/auth-scopes"
+    printf 'SECRET-child-error\n' >&2
+    [ ! -f "$HOME/auth-$scope-fail" ] || exit 86
+    cat "$HOME/auth-$scope.json"
+    exit 0
+fi
 if [ -f "$HOME/pause-client" ]; then
     printf 'CLIENT_READY\n'
     read -r release
@@ -118,6 +344,306 @@ fn fake_command(home: &Path, path: &str, args: &[&str]) -> Command {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_CACHE_HOME", home.join("cache"));
     command
+}
+
+#[cfg(unix)]
+#[test]
+fn auth_overview_is_scoped_credential_free_and_reuses_services() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let path = install_fake_opencode(home);
+    for name in ["two", "one", "broken", "empty"] {
+        assert!(invoke(home, &["create", name]).status.success());
+    }
+    fs::write(home.join("auth-one.json"), r#"[{"id":"provider.one","name":"SECRET-name","connections":[{"type":"credential","id":"SECRET-id","label":"SECRET-label","method":"key"},{"type":"credential","id":"SECRET-id","label":"SECRET-label","method":"oauth","status":{"status":"needs_auth","message":"SECRET-message","url":"SECRET-url"}},{"type":"env","name":"SECRET-variable"}],"token":"SECRET-token"}]"#).unwrap();
+    fs::write(home.join("auth-two.json"), r#"[{"id":"provider.two","name":"SECRET","connections":[{"type":"credential","id":"SECRET","label":"SECRET","method":"external"}]}]"#).unwrap();
+    fs::write(home.join("auth-empty.json"), "[]").unwrap();
+    fs::write(home.join("auth-broken-fail"), "").unwrap();
+    fs::write(home.join("auth-default.json"), r#"[{"id":"default.provider","name":"SECRET","connections":[{"type":"env","name":"SECRET"}]}]"#).unwrap();
+    for _ in 0..2 {
+        let output = fake_command(home, &path, &["auth"])
+            .env_remove("OPENCODE_PROFILE")
+            .env("FAKE_AUTH_OVERVIEW", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(output.stderr.is_empty());
+        assert!(!stdout.contains("SECRET"));
+        for expected in [
+            "provider.one",
+            "key",
+            "oauth",
+            "needs re-auth",
+            "environment",
+            "provider.two",
+            "external",
+            "Status",
+            "default.provider",
+            "none configured",
+            "Desktop local/default",
+            "Desktop selected server",
+        ] {
+            assert!(stdout.contains(expected), "{stdout}");
+        }
+        assert!(stdout.find("Profile broken").unwrap() < stdout.find("Profile one").unwrap());
+        assert!(stdout.contains("unavailable"));
+    }
+    for name in ["one", "two", "broken", "empty"] {
+        assert_eq!(
+            fs::read_to_string(state(home, name).join("fake-starts"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+    }
+    // Unknown schema is unavailable, without losing other scopes.
+    fs::write(home.join("auth-one.json"), r#"{"SECRET":"unexpected"}"#).unwrap();
+    let output = fake_command(home, &path, &["auth"])
+        .env("FAKE_AUTH_OVERVIEW", "1")
+        .env_remove("OPENCODE_PROFILE")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SECRET"));
+    assert!(output.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn auth_missing_executable_and_help_remain_safe() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "one"]).status.success());
+    let empty_path = home.join("empty-bin");
+    fs::create_dir(&empty_path).unwrap();
+    for args in [&["auth"][..], &["auth", "--help"][..]] {
+        let output = fake_command(home, empty_path.to_str().unwrap(), args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if args.len() == 1 {
+            assert!(stdout.contains("unavailable"));
+        } else {
+            assert!(stdout.contains("provider credentials"));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn install_fake_desktop(home: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = home.join("bin/opencode-desktop");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+trap 'touch "$HOME/desktop-done"' EXIT
+[ "$#" = 0 ] || exit 71
+[ "${OPENCODE_PASSWORD+x}" != x ] || exit 72
+[ "${OPENCODE_SERVER_PASSWORD+x}" != x ] || exit 73
+printf '%s\n' "$OPENCODE_PROFILE" >> "$HOME/desktop-calls"
+printf 'CONFIG=%s\nDATA=%s\nSTATE=%s\nCACHE=%s\nXDG_CONFIG=%s\n' "$OPENCODE_CONFIG_DIR" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" > "$HOME/desktop-env"
+echo desktop-stdout
+echo desktop-stderr >&2
+touch "$HOME/desktop-ready"
+i=0
+while [ ! -e "$HOME/desktop-release" ] && [ "$i" -lt 100 ]; do
+    sleep 0.05
+    i=$((i + 1))
+done
+exit 27
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn wait_for_desktop_marker(path: &Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Missing marker: {path:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+struct DesktopRelease<'a>(&'a Path);
+
+#[cfg(unix)]
+impl Drop for DesktopRelease<'_> {
+    fn drop(&mut self) {
+        let _ = fs::write(self.0.join("desktop-release"), "");
+        // Also clean up when an assertion fails, without panicking during unwind.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        while !self.0.join("desktop-done").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_assisted_launch_reuses_verified_service_without_credentials() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let path = install_fake_opencode(home);
+    install_fake_desktop(home);
+    let mut endpoints = Vec::new();
+    for name in ["one", "two"] {
+        assert!(invoke(home, &["create", name]).status.success());
+        for _ in 0..2 {
+            for marker in ["desktop-ready", "desktop-release", "desktop-done"] {
+                let _ = fs::remove_file(home.join(marker));
+            }
+            let release = DesktopRelease(home);
+            let output = fake_command(home, &path, &["desktop", name, "--manual"])
+                .env("OPENCODE_PASSWORD", "inherited-secret")
+                .env("OPENCODE_SERVER_PASSWORD", "inherited-secret")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            wait_for_desktop_marker(&home.join("desktop-ready"));
+            assert!(
+                !home.join("desktop-done").exists(),
+                "Desktop exited before release"
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(!stdout.contains("desktop-stdout"));
+            assert!(!stderr.contains("desktop-stderr"));
+            let desktop_env = fs::read_to_string(home.join("desktop-env")).unwrap();
+            for secret in ["\"password\"", "inherited-secret", "fake"] {
+                assert!(!stdout.contains(secret), "{stdout}");
+                assert!(!stderr.contains(secret), "{stderr}");
+            }
+            let record: serde_json::Value = serde_json::from_slice(
+                &fs::read(state(home, name).join("opencode/service.json")).unwrap(),
+            )
+            .unwrap();
+            let endpoint = record["url"].as_str().unwrap();
+            assert!(stdout.contains(&format!("Endpoint: {endpoint}")));
+            assert!(stdout.contains("Settings > Servers > Add server"));
+            assert!(stdout.contains("select the added server"));
+            assert!(stdout.contains("does not guarantee attachment"));
+            assert!(stdout.contains(
+                state(home, name)
+                    .join("opencode/service.json")
+                    .to_str()
+                    .unwrap()
+            ));
+            for expected in [
+                format!("CONFIG={}", config(home, name).display()),
+                format!("DATA={}", data(home, name).display()),
+                format!("STATE={}", state(home, name).display()),
+                format!(
+                    "CACHE={}",
+                    home.join("cache/opencode-profile/profiles")
+                        .join(name)
+                        .display()
+                ),
+                format!("XDG_CONFIG={}", config(home, name).join(".xdg").display()),
+            ] {
+                assert!(desktop_env.contains(&expected), "{desktop_env}");
+            }
+            endpoints.push(endpoint.to_owned());
+            fs::write(home.join("desktop-release"), "").unwrap();
+            wait_for_desktop_marker(&home.join("desktop-done"));
+            drop(release);
+        }
+        assert_eq!(
+            fs::read_to_string(state(home, name).join("fake-starts"))
+                .unwrap()
+                .trim(),
+            "1"
+        );
+    }
+    assert_eq!(endpoints[0], endpoints[1]);
+    assert_eq!(endpoints[2], endpoints[3]);
+    assert_ne!(endpoints[0], endpoints[2]);
+    assert_eq!(
+        fs::read_to_string(home.join("desktop-calls")).unwrap(),
+        "one\none\ntwo\ntwo\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn desktop_fails_closed_and_reports_missing_executable() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let path = install_fake_opencode(home);
+    install_fake_desktop(home);
+    for args in [
+        vec!["desktop", "missing"],
+        vec!["desktop", "../bad"],
+        vec!["desktop", "one", "--server", "http://example.com"],
+        vec!["desktop", "one", "extra"],
+    ] {
+        assert!(!fake_command(home, &path, &args)
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    assert!(invoke(home, &["create", "one"]).status.success());
+    fs::create_dir_all(state(home, "one")).unwrap();
+    fs::write(state(home, "one").join("fake-start-fail"), "").unwrap();
+    assert!(!fake_command(home, &path, &["desktop", "one", "--manual"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::remove_file(state(home, "one").join("fake-start-fail")).unwrap();
+    // An unowned native registration must not be adopted.
+    fs::create_dir_all(state(home, "one").join("opencode")).unwrap();
+    fs::write(
+        state(home, "one").join("opencode/service.json"),
+        r#"{"url":"http://127.0.0.1:49374","password":"never-print-me"}"#,
+    )
+    .unwrap();
+    let output = fake_command(home, &path, &["desktop", "one", "--manual"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("never-print-me"));
+    assert!(!home.join("desktop-calls").exists());
+
+    assert!(invoke(home, &["create", "clean"]).status.success());
+    fs::remove_file(home.join("bin/opencode-desktop")).unwrap();
+    // Restrict PATH so an installed real Desktop can never be launched.
+    for tool in ["mkdir", "sed"] {
+        std::os::unix::fs::symlink(format!("/usr/bin/{tool}"), home.join("bin").join(tool))
+            .unwrap();
+    }
+    let isolated_path = home.join("bin").display().to_string();
+    let output = fake_command(home, &isolated_path, &["desktop", "clean", "--manual"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("install it and ensure it is in PATH"));
+}
+
+#[test]
+fn desktop_help_is_local_and_documents_manual_attachment() {
+    let dir = TempDir::new().unwrap();
+    for args in [vec!["desktop", "--help"], vec!["help", "desktop"]] {
+        let output = invoke(dir.path(), &args);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Settings > Servers > Add server"));
+        assert!(text.contains("No password"));
+        assert!(text.contains("--manual"));
+        assert!(text.contains("By default"));
+        assert!(!text.contains("--experimental-auto-add"));
+    }
+    assert!(!dir.path().join("config").exists());
 }
 
 #[cfg(target_os = "linux")]

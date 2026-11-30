@@ -26,6 +26,11 @@ pub(crate) enum Action {
     List,
     /// List runtime service health and reboot autostart independently.
     Services,
+    /// Show configured authentication metadata, never credentials (not provider validation).
+    #[command(
+        long_about = "Show credential-free authentication metadata for every profile, the default\nOpenCode invoking environment, and separate Desktop scopes.\nStarts or reuses managed profile services; default OpenCode may start its own\nnative service. Environment overrides affect the default scope.\nUnavailable rows do not fail the command. No provider credentials are validated.\nDesktop has no supported authentication overview interface."
+    )]
+    Auth,
     /// Show a profile's paths and directory readiness.
     Show {
         /// Existing profile name.
@@ -46,6 +51,21 @@ pub(crate) enum Action {
             allow_hyphen_values = true
         )]
         args: Vec<String>,
+    },
+    /// Launch Desktop with version-pinned private server setup.
+    #[command(
+        long_about = "By default, use experimental, version-pinned Linux Desktop 2.4.2 private-schema\nupdates. The selected launcher and archive are verified before service startup.\nClose Desktop first. Fresh stores are seeded; existing stores are backed up before\nupdates. Existing databases require sqlite3 on PATH. The profile-private directory\nis tightened to 0700; the plaintext service password is stored owner-only.\nThe built-in/default server is hidden and the profile HTTP server is unhidden;\nunrelated settings and servers are preserved. Hiding does not stop the sidecar\nbackend. Select the added server manually; automatic selection and full isolation\nare not guaranteed.\n\n--manual uses assisted launch without private settings updates or version checks,\nfor unsupported builds or an already-open Desktop. In Desktop, open\nSettings > Servers > Add server, enter the endpoint and password from the printed\nstate-file path, then select the server. Environment does not guarantee attachment.\nNo password is printed or passed to Desktop in either mode.",
+        after_help = "Example: opencode-profile desktop hp\nNo Desktop arguments or routing overrides are accepted."
+    )]
+    Desktop {
+        /// Existing profile name.
+        name: String,
+        /// Assisted launch only, without private store updates or version checks.
+        #[arg(long)]
+        manual: bool,
+        /// Deprecated compatibility alias for the default behavior.
+        #[arg(long, hide = true, conflicts_with = "manual")]
+        experimental_auto_add: bool,
     },
     /// Manage the profile's persistent native OpenCode service.
     #[command(

@@ -217,7 +217,7 @@ fn native(profile: &Profile, action: &str, quiet: bool) -> Result<()> {
     let mut command = profile_command(profile, "opencode")?;
     command.args(["service", action]);
     if quiet {
-        command.stdout(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
     }
     let status = command
         .status()
@@ -229,8 +229,40 @@ fn native(profile: &Profile, action: &str, quiet: bool) -> Result<()> {
 }
 
 pub(crate) fn prepare_client(profile: &Profile) -> Result<(Command, String)> {
+    prepare_launch(profile, "opencode", true, false)
+}
+
+pub(crate) fn prepare_desktop(profile: &Profile, experimental: bool) -> Result<(Command, String)> {
+    let executable = if experimental {
+        Some(crate::desktop::verify()?)
+    } else {
+        None
+    };
+    prepare_launch(
+        profile,
+        executable
+            .as_ref()
+            .map(|p| p.to_str().context("Non-UTF8 Desktop launcher"))
+            .transpose()?
+            .unwrap_or("opencode-desktop"),
+        false,
+        experimental,
+    )
+}
+
+fn prepare_launch(
+    profile: &Profile,
+    program: &str,
+    authenticated: bool,
+    experimental: bool,
+) -> Result<(Command, String)> {
     let _lock = lock(profile)?;
     profile.require_config()?;
+    let fresh = if experimental {
+        Some(crate::desktop::fresh(profile)?)
+    } else {
+        None
+    };
     let managed = Managed::inspect(profile)?;
     managed.start(profile, true)?;
     // Capture the validated endpoint and credentials while removal is excluded.
@@ -244,10 +276,19 @@ pub(crate) fn prepare_client(profile: &Profile) -> Result<(Command, String)> {
         .filter(|value| !value.is_empty())
         .context("Native service registration has no password")?;
     let url = format!("http://127.0.0.1:{}", managed.port()?);
-    let mut command = profile_command(profile, "opencode")?;
-    command
-        .env("OPENCODE_PASSWORD", password)
-        .env("OPENCODE_SERVER_PASSWORD", password);
+    let mut command = profile_command(profile, program)?;
+    if let Some(path) = fresh {
+        crate::desktop::seed(&path, &url, password)?;
+    }
+    if authenticated {
+        command
+            .env("OPENCODE_PASSWORD", password)
+            .env("OPENCODE_SERVER_PASSWORD", password);
+    } else {
+        command
+            .env_remove("OPENCODE_PASSWORD")
+            .env_remove("OPENCODE_SERVER_PASSWORD");
+    }
     Ok((command, url))
 }
 

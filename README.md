@@ -101,6 +101,8 @@ opencode-profile remove --help
 
 Use `help COMMAND` to inspect launcher help unambiguously. Use `--` after the profile name when forwarding options to another program.
 
+For profile-scoped commands, the profile name may come first: `opencode-profile hp run`, `opencode-profile hp skills show`, `opencode-profile hp service status`, or `opencode-profile hp exec -- PROGRAM ARG...`. Names that match a top-level command still work with the canonical `COMMAND PROFILE` order.
+
 Names must contain 1–64 ASCII letters, digits, hyphens, or underscores and start with a letter or digit. Paths are resolved from the invoking environment: `HOME` must be set and XDG homes must resolve to absolute paths.
 
 `create` always starts fresh and reads no existing configuration. `clone` copies only `$schema`, `theme`, `model`, and `small_model` string preferences from another `opencode-profile` profile. It does not copy plugins, commands, agents, other config keys, auth, data, or autostart units. Review and transfer any extra configuration yourself. `remove` disables and cleans up any owned autostart unit, then stops the profile's managed service before deleting config, data, state, and cache; failed cleanup, shutdown, or ownership checks preserve the profile directories. Without `--yes`, removal requires an interactive terminal and typing the profile name.

@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
     version,
     about = "Manage isolated OpenCode profiles and run commands in their environment",
     long_about = "Manage independent OpenCode config, data, state, and cache directories.\nUse run to reuse one persistent native service per profile; use service\nto manage its lifecycle and exec as an unmanaged escape hatch.\nNeither command is a filesystem or network sandbox.",
-    after_help = "Examples:\n  opencode-profile create hp\n  opencode-profile run hp\n  opencode-profile run hp -- auth login\n  opencode-profile exec hp \"bunx oh-my-opencode-slim@latest install --no-tui --background-subagents=no\"\n\nUse 'opencode-profile <COMMAND> --help' for command details."
+    after_help = "Examples:\n  opencode-profile create hp\n  opencode-profile run hp\n  opencode-profile hp run\n  opencode-profile hp skills show\n  opencode-profile run hp -- auth login\n  opencode-profile exec hp \"bunx oh-my-opencode-slim@latest install --no-tui --background-subagents=no\"\n\nA profile name may precede show, run, desktop, service, exec, or skills.\nUse 'opencode-profile <COMMAND> --help' for command details."
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]

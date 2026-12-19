@@ -997,10 +997,14 @@ printf -- '---\nname: alpha\n---\n' > "$HOME/.agents/skills/alpha/SKILL.md"
 
     let shown = run(&["skills", "hp", "show"]);
     assert!(shown.status.success());
-    let shown = String::from_utf8_lossy(&shown.stdout);
-    assert!(shown.contains("mattpocock/alpha"));
-    assert!(shown.contains("other/alpha"));
-    assert!(shown.contains("owner/repo/alpha"));
+    let shown_text = String::from_utf8_lossy(&shown.stdout);
+    assert!(shown_text.contains("mattpocock/alpha"));
+    assert!(shown_text.contains("other/alpha"));
+    assert!(shown_text.contains("owner/repo/alpha"));
+    let prefixed = run(&["hp", "skills", "show"]);
+    assert!(prefixed.status.success());
+    assert_eq!(prefixed.stdout, shown.stdout);
+    assert!(run(&["hp", "show"]).status.success());
 
     assert!(run(&["skills", "hp", "remove", "other"]).status.success());
     assert!(!profile.join("skills/other").exists());

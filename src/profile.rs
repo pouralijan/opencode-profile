@@ -120,6 +120,49 @@ impl Profile {
         safe_settings_from(&path)
     }
 
+    pub(crate) fn xdg_ignore(&self) -> Result<Vec<String>> {
+        let path = self.config.join("opencode-profile.json");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                bail!("Refusing unsafe profile settings: {}", path.display());
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        }
+        let value: Value = serde_json::from_slice(&fs::read(&path)?)
+            .with_context(|| format!("Invalid JSON: {}", path.display()))?;
+        let object = value
+            .as_object()
+            .context("Profile settings must be a JSON object")?;
+        let Some(entries) = object.get("xdg_ignore") else {
+            return Ok(Vec::new());
+        };
+        let entries = entries
+            .as_array()
+            .context("Profile settings xdg_ignore must be an array of tool names")?;
+        let mut tools: Vec<String> = Vec::new();
+        for entry in entries {
+            let name = entry
+                .as_str()
+                .context("Profile settings xdg_ignore entries must be strings")?;
+            if name.is_empty()
+                || name.len() > 64
+                || name == "."
+                || name == ".."
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+            {
+                bail!("Invalid xdg_ignore tool name: {name:?}");
+            }
+            if !tools.iter().any(|tool| tool == name) {
+                tools.push(name.to_string());
+            }
+        }
+        Ok(tools)
+    }
+
     pub(crate) fn status(&self) -> &'static str {
         if !self.config.is_dir() || !self.data.is_dir() {
             "⚠ incomplete"

@@ -77,6 +77,8 @@ opencode-profile <COMMAND>
 | `create` | `create NAME` | Create a fresh, independent profile |
 | `list` | `list` | List profiles and directory readiness |
 | `show` | `show NAME` | Show profile paths and readiness |
+| `apps` | `apps NAME` | List profile application directories with sizes |
+| `clean` | `clean NAME --data\|--cache\|--state\|--config APP [--yes]` | Remove selected application directories (dry-run without `--yes`) |
 | `run` | `run NAME [-- OPENCODE_ARGS...]` | Start or reuse the profile's persistent service |
 | `desktop` | `desktop NAME [--manual]` | Version-pinned private server setup, or assisted launch |
 | `service` | `service NAME start\|status\|stop\|restart` | Manage a profile's service |
@@ -101,9 +103,11 @@ opencode-profile remove --help
 
 Use `help COMMAND` to inspect launcher help unambiguously. Use `--` after the profile name when forwarding options to another program.
 
-For profile-scoped commands, the profile name may come first: `opencode-profile hp run`, `opencode-profile hp skills show`, `opencode-profile hp service status`, or `opencode-profile hp exec -- PROGRAM ARG...`. Names that match a top-level command still work with the canonical `COMMAND PROFILE` order.
+For every profile-scoped command, the profile name may come first: `opencode-profile hp create`, `opencode-profile hp show`, `opencode-profile hp apps`, `opencode-profile hp clean --data containers`, `opencode-profile hp run`, `opencode-profile hp desktop`, `opencode-profile hp service status`, `opencode-profile hp exec -- PROGRAM ARG...`, `opencode-profile hp skills show`, `opencode-profile hp clone work`, and `opencode-profile hp remove`. Names that match a top-level command still work with the canonical `COMMAND PROFILE` order. Global commands (`list`, `services`, `auth`, `doctor`, `help`) do not take a profile prefix.
 
 Names must contain 1–64 ASCII letters, digits, hyphens, or underscores and start with a letter or digit. Paths are resolved from the invoking environment: `HOME` must be set and XDG homes must resolve to absolute paths.
+
+`apps NAME` lists top-level application directories across the four profile roots with recursive sizes; it never follows symlinks. `clean NAME` selects explicit application directories per root, refuses symlinks and invalid names, and only prints what would be removed unless `--yes` is passed. Some tools (for example rootless Podman) leave files under subordinate UIDs that cannot be removed directly; run their own reset command (`podman system reset`) before cleaning their directory.
 
 `create` always starts fresh and reads no existing configuration. `clone` copies only `$schema`, `theme`, `model`, and `small_model` string preferences from another `opencode-profile` profile. It does not copy plugins, commands, agents, other config keys, auth, data, or autostart units. Review and transfer any extra configuration yourself. `remove` disables and cleans up any owned autostart unit, then stops the profile's managed service before deleting config, data, state, and cache; failed cleanup, shutdown, or ownership checks preserve the profile directories. Without `--yes`, removal requires an interactive terminal and typing the profile name.
 
@@ -258,6 +262,18 @@ OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_ENABLE_EXA=1 opencode-p
 ```
 
 `exec` is an explicit escape hatch, **not a sandbox**: it does not validate commands, ensure a managed service, or enforce service attachment. Prefer `run` for OpenCode itself. Commands can still access your home, network, inherited credentials, and shell startup files; installers must honor the profile environment. For oh-my-opencode-slim, `--background-subagents=no` avoids editing shared shell startup files; supply the required flags on the service's first launch or restart it with those flags.
+
+### Ignore profile XDG homes for specific tools
+
+Some tools share system-wide data unnecessarily when they read the profile's `XDG_*` variables (for example Podman writing container storage under a profile's data directory). Add an optional profile settings file at `$OPENCODE_CONFIG_DIR/opencode-profile.json`:
+
+```json
+{
+  "xdg_ignore": ["podman", "buildah"]
+}
+```
+
+Listed tools run with the invoking environment's original `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` instead of the profile ones (variables unset in the invoking environment stay unset). The launcher prepends per-profile shims under `$XDG_STATE_HOME/opencode-profile/profiles/NAME/xdg-ignore-bin` to `PATH`, so this applies both to direct `exec` calls and to shells and processes OpenCode spawns. Absolute-path invocations are not intercepted. Restart the profile service after changing `xdg_ignore` so its `PATH` includes the shims. Malformed JSON, invalid tool names, and symlinked settings or shim paths fail closed. This setting is Unix-only.
 
 ### Manage profile-local skills
 

@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
     version,
     about = "Manage isolated OpenCode profiles and run commands in their environment",
     long_about = "Manage independent OpenCode config, data, state, and cache directories.\nUse run to reuse one persistent native service per profile; use service\nto manage its lifecycle and exec as an unmanaged escape hatch.\nNeither command is a filesystem or network sandbox.",
-    after_help = "Examples:\n  opencode-profile create hp\n  opencode-profile run hp\n  opencode-profile hp run\n  opencode-profile hp skills show\n  opencode-profile run hp -- auth login\n  opencode-profile exec hp \"bunx oh-my-opencode-slim@latest install --no-tui --background-subagents=no\"\n\nA profile name may precede show, run, desktop, service, exec, or skills.\nUse 'opencode-profile <COMMAND> --help' for command details."
+    after_help = "Examples:\n  opencode-profile create hp\n  opencode-profile run hp\n  opencode-profile hp run\n  opencode-profile hp skills show\n  opencode-profile run hp -- auth login\n  opencode-profile exec hp \"bunx oh-my-opencode-slim@latest install --no-tui --background-subagents=no\"\n\nA profile name may precede any profile-scoped command: create, show, apps,\nclean, run, desktop, service, exec, skills, clone, or remove.\nUse 'opencode-profile <COMMAND> --help' for command details."
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -35,6 +35,35 @@ pub(crate) enum Action {
     Show {
         /// Existing profile name.
         name: String,
+    },
+    /// List top-level application directories inside a profile's roots with sizes.
+    Apps {
+        /// Existing profile name.
+        name: String,
+    },
+    /// Remove selected application directories from a profile (dry-run without --yes).
+    #[command(
+        long_about = "List what would be removed by default; pass --yes to delete. Select at\nleast one application with --data, --cache, --state, or --config. Only direct\nnon-symlink application directories inside existing non-symlink profile roots\nare removed.",
+        after_help = "Examples:\n  opencode-profile apps hp\n  opencode-profile clean hp --data containers\n  opencode-profile clean hp --data containers --cache opencode --yes"
+    )]
+    Clean {
+        /// Existing profile name.
+        name: String,
+        /// Application directory under the profile data root (repeatable).
+        #[arg(long = "data", value_name = "APP")]
+        data: Vec<String>,
+        /// Application directory under the profile cache root (repeatable).
+        #[arg(long = "cache", value_name = "APP")]
+        cache: Vec<String>,
+        /// Application directory under the profile state root (repeatable).
+        #[arg(long = "state", value_name = "APP")]
+        state: Vec<String>,
+        /// Application directory under the profile config root (repeatable).
+        #[arg(long = "config", value_name = "APP")]
+        config: Vec<String>,
+        /// Delete instead of only listing what would be removed.
+        #[arg(long)]
+        yes: bool,
     },
     /// Launch OpenCode using a profile's persistent native service.
     #[command(

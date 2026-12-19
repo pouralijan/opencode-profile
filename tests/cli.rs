@@ -849,6 +849,97 @@ exit 23
 
 #[cfg(unix)]
 #[test]
+fn exec_xdg_ignore_keeps_listed_tools_on_host_xdg() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for tool in ["ignored-tool", "other-tool"] {
+        let path = bin.join(tool);
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+printf 'ARGS=%s\n' "$*"
+printf 'CONFIG=%s\nDATA=%s\nSTATE=%s\nCACHE=%s\n' "${XDG_CONFIG_HOME-unset}" "${XDG_DATA_HOME-unset}" "${XDG_STATE_HOME-unset}" "${XDG_CACHE_HOME-unset}"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let settings = config(home, "hp").join("opencode-profile.json");
+    fs::write(&settings, r#"{"xdg_ignore":["ignored-tool","other-tool"]}"#).unwrap();
+    let run = |args: &[&str]| fake_command(home, &path, args).output().unwrap();
+    let host_xdg = format!(
+        "ARGS=hello world\nCONFIG={}\nDATA={}\nSTATE={}\nCACHE={}\n",
+        home.join("config").display(),
+        home.join("data").display(),
+        home.join("state").display(),
+        home.join("cache").display(),
+    );
+    let output = run(&["exec", "hp", "--", "ignored-tool", "hello world"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), host_xdg);
+    let shell_output = run(&["exec", "hp", "ignored-tool hello world"]);
+    assert!(shell_output.status.success());
+    assert_eq!(String::from_utf8(shell_output.stdout).unwrap(), host_xdg);
+    let profile_xdg = format!(
+        "CONFIG={}\nDATA={}\nSTATE={}\nCACHE={}\n",
+        config(home, "hp").join(".xdg").display(),
+        data(home, "hp").display(),
+        state(home, "hp").display(),
+        home.join("cache/opencode-profile/profiles/hp").display(),
+    );
+    let output = run(&["exec", "hp", "--", "other-tool"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .starts_with("ARGS=\n"));
+    // Removing a tool from the list drops its stale shim even while other shims remain.
+    fs::write(&settings, r#"{"xdg_ignore":["ignored-tool"]}"#).unwrap();
+    let output = run(&["exec", "hp", "--", "other-tool"]);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_once('\n')
+            .unwrap()
+            .1,
+        profile_xdg
+    );
+    // An unset host XDG variable stays unset for ignored tools.
+    let output = Command::new(env!("CARGO_BIN_EXE_opencode-profile"))
+        .args(["exec", "hp", "--", "ignored-tool"])
+        .env("HOME", home)
+        .env("PATH", &path)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env_remove("XDG_CACHE_HOME")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("CACHE=unset\n"));
+    // Invalid configuration and unsafe entries fail closed.
+    fs::write(&settings, "not json").unwrap();
+    assert!(!run(&["exec", "hp", "true"]).status.success());
+    fs::write(&settings, r#"{"xdg_ignore":["../escape"]}"#).unwrap();
+    assert!(!run(&["exec", "hp", "true"]).status.success());
+    fs::write(&settings, r#"{"xdg_ignore":[]}"#).unwrap();
+    assert!(run(&["exec", "hp", "true"]).status.success());
+    let target = home.join("settings-target.json");
+    fs::write(&target, r#"{"xdg_ignore":[]}"#).unwrap();
+    fs::remove_file(&settings).unwrap();
+    std::os::unix::fs::symlink(&target, &settings).unwrap();
+    assert!(!run(&["exec", "hp", "true"]).status.success());
+}
+
+#[cfg(unix)]
+#[test]
 fn exec_rejects_symlinked_profile_paths() {
     use std::os::unix::fs::symlink;
     let dir = TempDir::new().unwrap();
@@ -1117,6 +1208,90 @@ fn inspection_commands_display_tables() {
         }
         assert!(text.contains("auth unverified"), "{text}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn apps_lists_profile_applications_and_clean_removes_selected_directories() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    let containers = data(home, "hp").join("containers");
+    fs::create_dir_all(containers.join("storage")).unwrap();
+    fs::write(containers.join("storage/blob"), vec![0; 2048]).unwrap();
+    fs::set_permissions(
+        containers.join("storage"),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    let data_opencode = data(home, "hp").join("opencode");
+    fs::create_dir(&data_opencode).unwrap();
+    let cache_opencode = home.join("cache/opencode-profile/profiles/hp/opencode");
+    fs::create_dir_all(&cache_opencode).unwrap();
+
+    let listed = invoke(home, &["apps", "hp"]);
+    assert!(listed.status.success());
+    let text = String::from_utf8(listed.stdout.clone()).unwrap();
+    for value in [
+        "Root",
+        "Application",
+        "Size",
+        "containers",
+        "2.0 KiB",
+        "opencode",
+        "cache",
+    ] {
+        assert!(text.contains(value), "missing {value} in:\n{text}");
+    }
+    let prefixed = invoke(home, &["hp", "apps"]);
+    assert!(prefixed.status.success());
+    assert_eq!(prefixed.stdout, listed.stdout);
+    assert!(!invoke(home, &["apps", "missing"]).status.success());
+
+    assert!(!invoke(home, &["clean", "hp"]).status.success());
+    let dry = invoke(home, &["hp", "clean", "--data", "containers"]);
+    assert!(dry.status.success());
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("would remove"));
+    assert!(containers.is_dir());
+    let cleaned = invoke(home, &["clean", "hp", "--data", "containers", "--yes"]);
+    assert!(cleaned.status.success());
+    assert!(!containers.exists());
+    assert!(data_opencode.is_dir());
+    assert!(
+        !invoke(home, &["clean", "hp", "--data", "containers", "--yes"])
+            .status
+            .success()
+    );
+    assert!(!invoke(home, &["clean", "hp", "--data", "../escape"])
+        .status
+        .success());
+
+    let outside = home.join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, data(home, "hp").join("linked")).unwrap();
+    assert!(!invoke(home, &["clean", "hp", "--data", "linked", "--yes"])
+        .status
+        .success());
+    assert!(outside.is_dir());
+    fs::remove_file(data(home, "hp").join("linked")).unwrap();
+
+    let cleaned_cache = invoke(home, &["clean", "hp", "--cache", "opencode", "--yes"]);
+    assert!(cleaned_cache.status.success());
+    assert!(!cache_opencode.exists());
+}
+
+#[test]
+fn profile_first_order_works_for_create_clone_and_remove() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["hp", "create"]).status.success());
+    assert!(config(home, "hp").is_dir());
+    assert!(invoke(home, &["hp", "clone", "work"]).status.success());
+    assert!(config(home, "work").is_dir());
+    assert!(invoke(home, &["hp", "remove", "--yes"]).status.success());
+    assert!(!config(home, "hp").exists());
+    assert!(config(home, "work").is_dir());
 }
 
 #[test]

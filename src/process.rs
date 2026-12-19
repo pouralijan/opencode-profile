@@ -1,7 +1,9 @@
 use crate::profile::Profile;
 use anyhow::{bail, Context, Result};
+use std::env;
 use std::fs;
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn server_position(args: &[String]) -> Result<Option<usize>> {
@@ -172,6 +174,7 @@ pub(crate) fn profile_command(profile: &Profile, program: &str) -> Result<Comman
     // XDG_CONFIG_HOME/opencode/cli.json holds CLI preferences, separate from OPENCODE_CONFIG_DIR.
     let xdg_config = profile.config.join(".xdg");
     fs::create_dir_all(xdg_config.join("opencode"))?;
+    let ignored = profile.xdg_ignore()?;
     let mut command = Command::new(program);
     command
         .env("OPENCODE_CONFIG_DIR", &profile.config)
@@ -183,7 +186,91 @@ pub(crate) fn profile_command(profile: &Profile, program: &str) -> Result<Comman
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    if !ignored.is_empty() {
+        #[cfg(unix)]
+        {
+            let dir = install_tool_shims(profile, &ignored)?;
+            let mut paths = vec![dir];
+            if let Some(path) = env::var_os("PATH") {
+                paths.extend(env::split_paths(&path));
+            }
+            command.env("PATH", env::join_paths(paths)?);
+        }
+        #[cfg(not(unix))]
+        bail!("xdg_ignore profile setting is only supported on Unix");
+    }
     Ok(command)
+}
+
+#[cfg(unix)]
+fn install_tool_shims(profile: &Profile, tools: &[String]) -> Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = profile.state.join("xdg-ignore-bin");
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            bail!("Refusing unsafe tool shim path: {}", dir.display());
+        }
+        Ok(_) => (),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&dir)?,
+        Err(e) => return Err(e.into()),
+    }
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let keep = name
+            .to_str()
+            .is_some_and(|name| tools.iter().any(|tool| tool == name));
+        if !keep {
+            if entry.metadata()?.is_dir() {
+                bail!(
+                    "Refusing unexpected directory in tool shim path: {}",
+                    entry.path().display()
+                );
+            }
+            fs::remove_file(entry.path())?;
+        }
+    }
+    for tool in tools {
+        let path = dir.join(tool);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                bail!("Refusing unsafe tool shim: {}", path.display());
+            }
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        fs::write(&path, shim_script(tool, &dir)?)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn shim_script(tool: &str, dir: &Path) -> Result<String> {
+    let dir = dir.to_str().context("Tool shim path must be UTF-8")?;
+    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+    let mut script = String::from("#!/bin/sh\nset -f\n");
+    script.push_str(&format!("_shim_dir={}\n", quote(dir)));
+    script.push_str("_ifs=$IFS\nIFS=:\n_filtered=\nfor _entry in $PATH; do\n  if [ \"$_entry\" != \"$_shim_dir\" ]; then\n    if [ -z \"$_filtered\" ]; then _filtered=$_entry; else _filtered=\"$_filtered:$_entry\"; fi\n  fi\ndone\nIFS=$_ifs\nPATH=$_filtered\nexport PATH\nunset _shim_dir _ifs _filtered _entry\n");
+    for key in [
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        match env::var_os(key) {
+            Some(value) => {
+                let value = value
+                    .to_str()
+                    .with_context(|| format!("{key} must be UTF-8 to build a tool shim"))?;
+                script.push_str(&format!("export {key}={}\n", quote(value)));
+            }
+            None => script.push_str(&format!("unset {key}\n")),
+        }
+    }
+    script.push_str(&format!("exec {} \"$@\"\n", quote(tool)));
+    Ok(script)
 }
 
 pub(crate) fn launch(command: &mut Command) -> Result<i32> {

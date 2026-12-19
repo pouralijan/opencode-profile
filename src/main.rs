@@ -17,8 +17,13 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal};
 
 const COMMANDS: &[&str] = &[
-    "create", "list", "services", "auth", "show", "run", "desktop", "service", "exec", "skills",
-    "clone", "remove", "doctor", "help",
+    "create", "list", "services", "auth", "show", "apps", "clean", "run", "desktop", "service",
+    "exec", "skills", "clone", "remove", "doctor", "help",
+];
+
+const PROFILE_COMMANDS: &[&str] = &[
+    "create", "show", "apps", "clean", "run", "desktop", "service", "exec", "skills", "clone",
+    "remove",
 ];
 
 // Accept `opencode-profile PROFILE COMMAND ...` and rewrite it to the canonical
@@ -33,13 +38,10 @@ fn normalize_args(args: Vec<OsString>) -> Vec<OsString> {
     let Some(action) = args[2].to_str().map(str::to_string) else {
         return args;
     };
-    if profile.starts_with('-') || COMMANDS.contains(&profile.as_str()) {
-        return args;
-    }
-    if !matches!(
-        action.as_str(),
-        "show" | "run" | "desktop" | "service" | "exec" | "skills"
-    ) {
+    if profile.starts_with('-')
+        || COMMANDS.contains(&profile.as_str())
+        || !PROFILE_COMMANDS.contains(&action.as_str())
+    {
         return args;
     }
     let mut iter = args.into_iter();
@@ -69,4 +71,35 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_args;
+    use std::ffi::OsString;
+
+    #[test]
+    fn profile_prefix_is_normalized_for_every_profile_command() {
+        for action in [
+            "create", "show", "apps", "clean", "run", "desktop", "service", "exec", "skills",
+            "clone", "remove",
+        ] {
+            let input = ["opencode-profile", "hp", action, "extra"]
+                .into_iter()
+                .map(OsString::from)
+                .collect();
+            let expected = ["opencode-profile", action, "hp", "extra"]
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            assert_eq!(normalize_args(input), expected);
+        }
+        for global in ["list", "services", "auth", "doctor", "help"] {
+            let input = ["opencode-profile", "hp", global]
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>();
+            assert_eq!(normalize_args(input.clone()), input);
+        }
+    }
 }

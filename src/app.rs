@@ -63,6 +63,7 @@ pub(crate) fn execute(cli: Cli) -> Result<i32> {
             experimental_auto_add: _,
         } => return crate::process::desktop(&roots.profile(&name)?, !manual),
         Action::Exec { name, args } => return exec(&roots.profile(&name)?, args),
+        Action::Skills { args } => crate::skills::command(&roots, &args)?,
         Action::Service { name, action } => {
             return crate::service::operate(&roots.profile(&name)?, action);
         }

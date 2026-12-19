@@ -93,6 +93,22 @@ pub(crate) enum Action {
         )]
         args: Vec<String>,
     },
+    /// Manage profile-local skills.
+    #[command(
+        long_about = "Manage profile-local skills. Add and update run the official skills.sh\ninstaller with the profile's home, then move the copied skills into the\nprofile's own skills source. COLLECTION is OWNER (meaning OWNER/skills) or\nOWNER/REPO; it defaults to mattpocock. They require Node.js (npx) and\nnetwork access. Show and remove work offline; remove only deletes the\nmanaged collection.",
+        after_help = "Examples:\n  opencode-profile skills hp show\n  opencode-profile skills hp add mattpocock\n  opencode-profile skills hp add owner/repo\n  opencode-profile skills hp update mattpocock\n  opencode-profile skills hp remove mattpocock\n\nThe older order (skills add|remove|list|update PROFILE [COLLECTION]) and\nlegacy alias (skills PROFILE, meaning add mattpocock) are also accepted."
+    )]
+    Skills {
+        /// PROFILE ACTION [COLLECTION]; e.g. hp add mattpocock or hp show.
+        #[arg(
+            value_name = "SKILLS_ARGS",
+            required = true,
+            num_args = 1..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<String>,
+    },
     /// Create a new profile with only safe display/model preferences from another.
     #[command(
         after_help = "Copies only string theme, model, and small_model settings with the default schema.\nPlugins, provider settings, credentials, and data are not copied.\n\nExample: opencode-profile clone hp work"

@@ -186,7 +186,7 @@ pub(crate) fn profile_command(profile: &Profile, program: &str) -> Result<Comman
     Ok(command)
 }
 
-fn launch(command: &mut Command) -> Result<i32> {
+pub(crate) fn launch(command: &mut Command) -> Result<i32> {
     let status = command.status()?;
     #[cfg(unix)]
     {

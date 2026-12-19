@@ -863,6 +863,207 @@ fn exec_rejects_symlinked_profile_paths() {
     assert!(fs::read_dir(outside).unwrap().next().is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn skills_installs_through_the_official_installer_into_the_profile() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let calls = home.join("npx-calls");
+    let npx = bin.join("npx");
+    fs::write(
+        &npx,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+mkdir -p "$HOME/.agents/skills/alpha" "$HOME/.agents/skills/beta"
+printf -- '---\nname: alpha\n---\n' > "$HOME/.agents/skills/alpha/SKILL.md"
+printf -- '---\nname: beta\n---\n' > "$HOME/.agents/skills/beta/SKILL.md"
+"#,
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&npx, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_opencode-profile"))
+            .args(args)
+            .env("HOME", home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .output()
+            .unwrap()
+    };
+    let profile = config(home, "hp");
+    let dest = profile.join("skills/mattpocock");
+
+    let first = run(&["skills", "add", "hp"]);
+    assert!(first.status.success(), "{first:?}");
+    assert!(dest.join("alpha/SKILL.md").is_file());
+    assert!(dest.join("beta/SKILL.md").is_file());
+    assert!(dest.join(".managed").is_file());
+    assert!(!profile.join(".agents").exists());
+    assert!(
+        String::from_utf8_lossy(&first.stdout).contains(dest.to_str().unwrap()),
+        "output should name the install directory"
+    );
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "-y skills@latest add mattpocock/skills -a opencode -g -y\n"
+    );
+
+    assert!(run(&["skills", "hp"]).status.success());
+    fs::write(dest.join("obsolete"), "old").unwrap();
+    assert!(run(&["skills", "update", "hp"]).status.success());
+    assert!(!dest.join("obsolete").exists());
+    let custom = profile.join("skills/custom");
+    fs::create_dir(&custom).unwrap();
+    fs::write(custom.join("SKILL.md"), "custom").unwrap();
+    let listed = run(&["skills", "list", "hp"]);
+    assert!(listed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stdout).trim(),
+        "custom\nmattpocock/alpha\nmattpocock/beta"
+    );
+    fs::remove_file(dest.join(".managed")).unwrap();
+    for action in ["add", "update", "remove"] {
+        assert!(!run(&["skills", action, "hp"]).status.success());
+    }
+    assert!(dest.join("alpha/SKILL.md").is_file());
+    fs::write(dest.join(".managed"), "").unwrap();
+    assert!(run(&["skills", "remove", "hp"]).status.success());
+    assert!(!dest.exists());
+    assert!(custom.join("SKILL.md").is_file());
+    assert!(run(&["skills", "remove", "hp"]).status.success());
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_accepts_profile_first_syntax_and_multiple_collections() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let calls = home.join("npx-calls");
+    let npx = bin.join("npx");
+    fs::write(
+        &npx,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+mkdir -p "$HOME/.agents/skills/alpha"
+printf -- '---\nname: alpha\n---\n' > "$HOME/.agents/skills/alpha/SKILL.md"
+"#,
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&npx, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_opencode-profile"))
+            .args(args)
+            .env("HOME", home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .output()
+            .unwrap()
+    };
+    let profile = config(home, "hp");
+
+    assert!(run(&["skills", "hp", "add", "mattpocock"]).status.success());
+    assert!(run(&["skills", "hp", "add", "other"]).status.success());
+    assert!(run(&["skills", "hp", "add", "owner/repo"]).status.success());
+    assert!(profile.join("skills/mattpocock/alpha/SKILL.md").is_file());
+    assert!(profile.join("skills/other/alpha/SKILL.md").is_file());
+    assert!(profile.join("skills/owner/repo/alpha/SKILL.md").is_file());
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "-y skills@latest add mattpocock/skills -a opencode -g -y\n\
+         -y skills@latest add other/skills -a opencode -g -y\n\
+         -y skills@latest add owner/repo -a opencode -g -y\n"
+    );
+
+    let shown = run(&["skills", "hp", "show"]);
+    assert!(shown.status.success());
+    let shown = String::from_utf8_lossy(&shown.stdout);
+    assert!(shown.contains("mattpocock/alpha"));
+    assert!(shown.contains("other/alpha"));
+    assert!(shown.contains("owner/repo/alpha"));
+
+    assert!(run(&["skills", "hp", "remove", "other"]).status.success());
+    assert!(!profile.join("skills/other").exists());
+    assert!(profile.join("skills/mattpocock/alpha/SKILL.md").is_file());
+    assert!(run(&["skills", "hp", "remove", "owner/repo"])
+        .status
+        .success());
+    assert!(!profile.join("skills/owner/repo").exists());
+
+    let calls_before = fs::read_to_string(&calls).unwrap();
+    assert!(!run(&["skills", "hp", "add", "../escape"]).status.success());
+    assert_eq!(fs::read_to_string(&calls).unwrap(), calls_before);
+    assert!(!run(&["skills", "hp", "show", "extra"]).status.success());
+}
+
+#[test]
+fn skills_require_existing_profiles_and_valid_arguments() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    for action in ["add", "remove", "list", "update"] {
+        assert!(!invoke(home, &["skills", action, "missing"])
+            .status
+            .success());
+        assert!(!invoke(home, &["skills", action]).status.success());
+    }
+    assert!(!invoke(home, &["skills", "hp", "extra"]).status.success());
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    let output = invoke(home, &["skills", "list", "hp"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No skills installed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_refuse_symlinked_directories_and_skip_linked_skills() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    let outside = home.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join(".managed"), "").unwrap();
+    fs::write(outside.join("SKILL.md"), "untouched").unwrap();
+    let skills = config(home, "hp").join("skills");
+    symlink(&outside, &skills).unwrap();
+    for action in ["add", "update", "remove", "list"] {
+        assert!(!invoke(home, &["skills", action, "hp"]).status.success());
+    }
+    fs::remove_file(&skills).unwrap();
+    fs::create_dir(&skills).unwrap();
+    symlink(&outside, skills.join("mattpocock")).unwrap();
+    for action in ["add", "update", "remove"] {
+        assert!(!invoke(home, &["skills", action, "hp"]).status.success());
+    }
+    let listed = invoke(home, &["skills", "list", "hp"]);
+    assert!(listed.status.success());
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("No skills installed"));
+    assert_eq!(
+        fs::read_to_string(outside.join("SKILL.md")).unwrap(),
+        "untouched"
+    );
+}
+
 #[test]
 fn inspection_commands_display_tables() {
     let dir = TempDir::new().unwrap();

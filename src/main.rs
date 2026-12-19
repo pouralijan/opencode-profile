@@ -7,6 +7,7 @@ mod output;
 mod process;
 mod profile;
 mod service;
+mod skills;
 
 use app::execute;
 use clap::Parser;

@@ -84,6 +84,7 @@ opencode-profile <COMMAND>
 | `services` | `services` | List runtime health and autostart status for all known profiles |
 | `auth` | `auth` | Credential-free configured authentication overview (not provider validation) |
 | `exec` | `exec NAME "COMMAND"` or `exec NAME -- PROGRAM ARG...` | Run a command in a profile environment |
+| `skills` | `skills NAME show\|add\|remove\|update [COLLECTION]` | Manage profile-local skills |
 | `clone` | `clone SOURCE DESTINATION` | Copy safe display/model preferences into a new profile |
 | `remove` | `remove NAME [--yes]` | Delete all four profile directories |
 | `doctor` | `doctor` | Show OpenCode's location, roots, and profile readiness |
@@ -255,6 +256,33 @@ OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_ENABLE_EXA=1 opencode-p
 ```
 
 `exec` is an explicit escape hatch, **not a sandbox**: it does not validate commands, ensure a managed service, or enforce service attachment. Prefer `run` for OpenCode itself. Commands can still access your home, network, inherited credentials, and shell startup files; installers must honor the profile environment. For oh-my-opencode-slim, `--background-subagents=no` avoids editing shared shell startup files; supply the required flags on the service's first launch or restart it with those flags.
+
+### Manage profile-local skills
+
+`opencode-profile skills NAME add COLLECTION` runs the official skills.sh installer
+(`npx -y skills@latest add SOURCE -a opencode -g -y`) with the profile's home
+directory so its copies land inside the profile. `COLLECTION` is `OWNER` (meaning
+source `OWNER/skills`, installed under `$OPENCODE_CONFIG_DIR/skills/OWNER`) or
+`OWNER/REPO` (installed under `$OPENCODE_CONFIG_DIR/skills/OWNER/REPO`); it defaults
+to `mattpocock`. The copied skill folders are moved into that profile skills source;
+your shared `~/.agents/skills` is not touched. `skills NAME update COLLECTION`
+safely re-adds a collection using the same installer. Add and update need Node.js
+(`npx`) and network access.
+A directory at the destination without a `.managed` marker is refused, not
+overwritten. `skills NAME remove [COLLECTION]` removes only that managed collection,
+leaving other collections and manual skills alone. `skills NAME show` (or `list`)
+lists profile-local skill directories containing `SKILL.md`, without following
+symlinks. Show and remove work offline. The older order
+(`skills add|remove|list|update NAME [COLLECTION]`) and legacy `skills NAME` alias
+for adding `mattpocock` are also accepted.
+
+```sh
+opencode-profile skills hp add mattpocock
+opencode-profile skills hp add owner/repo
+opencode-profile skills hp show
+opencode-profile skills hp update mattpocock
+opencode-profile skills hp remove mattpocock
+```
 
 ## Profile paths and isolation
 

@@ -1,8 +1,8 @@
-use crate::cli::{Action, Cli};
+use crate::cli::{Action, Cli, XdgIgnoreAction};
 use crate::output::{print_output, print_profiles, print_table, print_table_three};
 use crate::process::{exec, run};
 use crate::profile::{Profile, Roots};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -94,6 +94,13 @@ pub(crate) fn execute(cli: Cli) -> Result<i32> {
         } => return crate::process::desktop(&roots.profile(&name)?, !manual),
         Action::Exec { name, args } => return exec(&roots.profile(&name)?, args),
         Action::Skills { args } => crate::skills::command(&roots, &args)?,
+        Action::XdgIgnore { name, action } => {
+            let profile = roots.profile(&name)?;
+            if !profile.exists() {
+                bail!("Profile '{name}' not found");
+            }
+            xdg_ignore(&profile, action)?;
+        }
         Action::Service { name, action } => {
             return crate::service::operate(&roots.profile(&name)?, action);
         }
@@ -308,7 +315,12 @@ fn clean(selections: &[(&str, &std::path::Path, &Vec<String>)], yes: bool) -> Re
         return Ok(());
     }
     for (_, _, path) in &targets {
-        remove_tree(path)?;
+        remove_tree(path).with_context(|| {
+            format!(
+                "Removing {}. If a tool uses subordinate UIDs (for example rootless Podman containers), run its reset command (for example `podman system reset --force` inside the profile environment) before cleaning",
+                path.display()
+            )
+        })?;
     }
     print_table_three(
         ["Root", "Application", "Action"],
@@ -326,25 +338,94 @@ fn clean(selections: &[(&str, &std::path::Path, &Vec<String>)], yes: bool) -> Re
     Ok(())
 }
 
+fn xdg_ignore(profile: &Profile, action: Option<XdgIgnoreAction>) -> Result<()> {
+    profile.require_config()?;
+    let mut tools = profile.xdg_ignore()?;
+    match action.unwrap_or(XdgIgnoreAction::Show) {
+        XdgIgnoreAction::Show => {
+            if tools.is_empty() {
+                print_output("No tools ignore profile XDG homes");
+            } else {
+                print_table(
+                    ["◈ Profile", "◈ Ignored tool"],
+                    tools
+                        .into_iter()
+                        .map(|tool| [profile.name.clone(), tool])
+                        .collect(),
+                );
+            }
+        }
+        XdgIgnoreAction::Add { tools: names } => {
+            for name in &names {
+                crate::profile::validate_xdg_tool(name)?;
+            }
+            let mut added = Vec::new();
+            for name in names {
+                if !tools.contains(&name) {
+                    tools.push(name.clone());
+                    added.push(name);
+                }
+            }
+            if !added.is_empty() {
+                profile.set_xdg_ignore(&tools)?;
+                print_output(&format!("✓ Added xdg_ignore: {}", added.join(", ")));
+            } else {
+                print_output("Already ignored; no changes");
+            }
+            print_output(&format!(
+                "Restart the profile service to apply: opencode-profile service {} restart",
+                profile.name
+            ));
+        }
+        XdgIgnoreAction::Remove { tools: names } => {
+            let missing: Vec<String> = names
+                .iter()
+                .filter(|name| !tools.contains(name))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                bail!("Not ignored: {}", missing.join(", "));
+            }
+            let before = tools.len();
+            tools.retain(|tool| !names.contains(tool));
+            if tools.len() != before {
+                profile.set_xdg_ignore(&tools)?;
+                print_output(&format!("✓ Removed xdg_ignore: {}", names.join(", ")));
+            } else {
+                print_output("No changes");
+            }
+            print_output(&format!(
+                "Restart the profile service to apply: opencode-profile service {} restart",
+                profile.name
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn remove_tree(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fn unlock(path: &Path) -> Result<()> {
-            let meta = fs::symlink_metadata(path)?;
+            let meta = fs::symlink_metadata(path)
+                .with_context(|| format!("Inspecting {}", path.display()))?;
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Ok(());
             }
             let mode = meta.permissions().mode();
             if mode & 0o700 != 0o700 {
-                fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+                fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))
+                    .with_context(|| format!("Unlocking {}", path.display()))?;
             }
-            for entry in fs::read_dir(path)? {
+            for entry in
+                fs::read_dir(path).with_context(|| format!("Reading {}", path.display()))?
+            {
                 unlock(&entry?.path())?;
             }
             Ok(())
         }
         unlock(path)?;
     }
-    fs::remove_dir_all(path).map_err(|e| anyhow::anyhow!("Removing {}: {e}", path.display()))
+    fs::remove_dir_all(path).with_context(|| format!("Deleting {}", path.display()))
 }

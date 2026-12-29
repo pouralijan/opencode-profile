@@ -17,12 +17,37 @@ use std::ffi::OsString;
 use std::io::{self, IsTerminal};
 
 const COMMANDS: &[&str] = &[
-    "create", "list", "services", "auth", "show", "apps", "clean", "run", "desktop", "service",
-    "exec", "skills", "clone", "remove", "doctor", "help",
+    "create",
+    "list",
+    "services",
+    "auth",
+    "show",
+    "apps",
+    "clean",
+    "run",
+    "desktop",
+    "service",
+    "exec",
+    "skills",
+    "xdg-ignore",
+    "clone",
+    "remove",
+    "doctor",
+    "help",
 ];
 
 const PROFILE_COMMANDS: &[&str] = &[
-    "create", "show", "apps", "clean", "run", "desktop", "service", "exec", "skills", "clone",
+    "create",
+    "show",
+    "apps",
+    "clean",
+    "run",
+    "desktop",
+    "service",
+    "exec",
+    "skills",
+    "xdg-ignore",
+    "clone",
     "remove",
 ];
 
@@ -81,8 +106,18 @@ mod tests {
     #[test]
     fn profile_prefix_is_normalized_for_every_profile_command() {
         for action in [
-            "create", "show", "apps", "clean", "run", "desktop", "service", "exec", "skills",
-            "clone", "remove",
+            "create",
+            "show",
+            "apps",
+            "clean",
+            "run",
+            "desktop",
+            "service",
+            "exec",
+            "skills",
+            "xdg-ignore",
+            "clone",
+            "remove",
         ] {
             let input = ["opencode-profile", "hp", action, "extra"]
                 .into_iter()

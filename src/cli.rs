@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
     version,
     about = "Manage isolated OpenCode profiles and run commands in their environment",
     long_about = "Manage independent OpenCode config, data, state, and cache directories.\nUse run to reuse one persistent native service per profile; use service\nto manage its lifecycle and exec as an unmanaged escape hatch.\nNeither command is a filesystem or network sandbox.",
-    after_help = "Examples:\n  opencode-profile create hp\n  opencode-profile run hp\n  opencode-profile hp run\n  opencode-profile hp skills show\n  opencode-profile run hp -- auth login\n  opencode-profile exec hp \"bunx oh-my-opencode-slim@latest install --no-tui --background-subagents=no\"\n\nA profile name may precede any profile-scoped command: create, show, apps,\nclean, run, desktop, service, exec, skills, clone, or remove.\nUse 'opencode-profile <COMMAND> --help' for command details."
+    after_help = "Examples:\n  opencode-profile create hp\n  opencode-profile run hp\n  opencode-profile hp run\n  opencode-profile hp skills show\n  opencode-profile run hp -- auth login\n  opencode-profile exec hp \"bunx oh-my-opencode-slim@latest install --no-tui --background-subagents=no\"\n\nA profile name may precede any profile-scoped command: create, show, apps,\nclean, run, desktop, service, exec, skills, xdg-ignore, clone, or remove.\nUse 'opencode-profile <COMMAND> --help' for command details."
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -138,6 +138,18 @@ pub(crate) enum Action {
         )]
         args: Vec<String>,
     },
+    /// Show or change tools that ignore profile XDG homes.
+    #[command(
+        long_about = "Show or change the profile's xdg_ignore list. Listed executables keep the\ninvoking environment's XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, and\nXDG_CACHE_HOME instead of the profile-owned directories.\nRestart the profile service after changing the list so its PATH includes the shims.",
+        after_help = "Examples:\n  opencode-profile xdg-ignore hp\n  opencode-profile hp xdg-ignore add podman buildah\n  opencode-profile hp xdg-ignore remove podman\n  opencode-profile hp xdg-ignore show"
+    )]
+    XdgIgnore {
+        /// Existing profile name.
+        name: String,
+        /// Action; omitted means show.
+        #[command(subcommand)]
+        action: Option<XdgIgnoreAction>,
+    },
     /// Create a new profile with only safe display/model preferences from another.
     #[command(
         after_help = "Copies only string theme, model, and small_model settings with the default schema.\nPlugins, provider settings, credentials, and data are not copied.\n\nExample: opencode-profile clone hp work"
@@ -161,6 +173,24 @@ pub(crate) enum Action {
     },
     /// Show OpenCode's location, profile roots, and readiness (not authentication).
     Doctor,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum XdgIgnoreAction {
+    /// Show tools that ignore profile XDG homes.
+    Show,
+    /// Add executable names to the ignored list.
+    Add {
+        /// Executable names to add.
+        #[arg(required = true, value_name = "TOOL")]
+        tools: Vec<String>,
+    },
+    /// Remove executable names from the ignored list.
+    Remove {
+        /// Executable names to remove.
+        #[arg(required = true, value_name = "TOOL")]
+        tools: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]

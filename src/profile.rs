@@ -146,21 +146,36 @@ impl Profile {
             let name = entry
                 .as_str()
                 .context("Profile settings xdg_ignore entries must be strings")?;
-            if name.is_empty()
-                || name.len() > 64
-                || name == "."
-                || name == ".."
-                || !name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
-            {
-                bail!("Invalid xdg_ignore tool name: {name:?}");
-            }
+            validate_xdg_tool(name)?;
             if !tools.iter().any(|tool| tool == name) {
                 tools.push(name.to_string());
             }
         }
         Ok(tools)
+    }
+
+    pub(crate) fn set_xdg_ignore(&self, tools: &[String]) -> Result<()> {
+        self.require_config()?;
+        let path = self.config.join("opencode-profile.json");
+        let mut object = match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                bail!("Refusing unsafe profile settings: {}", path.display());
+            }
+            Ok(_) => {
+                let value: Value = serde_json::from_slice(&fs::read(&path)?)
+                    .with_context(|| format!("Invalid JSON: {}", path.display()))?;
+                value
+                    .as_object()
+                    .cloned()
+                    .context("Profile settings must be a JSON object")?
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
+            Err(e) => return Err(e.into()),
+        };
+        object.insert("xdg_ignore".into(), json!(tools));
+        let mut data = serde_json::to_vec_pretty(&Value::Object(object))?;
+        data.push(b'\n');
+        fs::write(&path, data).with_context(|| format!("Writing {}", path.display()))
     }
 
     pub(crate) fn status(&self) -> &'static str {
@@ -195,6 +210,20 @@ impl Profile {
         }
         Ok(())
     }
+}
+
+pub(crate) fn validate_xdg_tool(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.len() > 64
+        || name == "."
+        || name == ".."
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        bail!("Invalid xdg_ignore tool name: {name:?}");
+    }
+    Ok(())
 }
 
 fn safe_settings_from(path: &Path) -> Result<Value> {

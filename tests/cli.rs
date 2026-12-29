@@ -847,6 +847,40 @@ exit 23
     }
 }
 
+#[test]
+fn xdg_ignore_command_lists_adds_and_removes_tools() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+
+    let empty = invoke(home, &["hp", "xdg-ignore"]);
+    assert!(empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("No tools ignore"));
+
+    assert!(
+        invoke(home, &["hp", "xdg-ignore", "add", "podman", "buildah"])
+            .status
+            .success()
+    );
+    let shown = invoke(home, &["xdg-ignore", "hp", "show"]);
+    assert!(shown.status.success());
+    let stdout = String::from_utf8_lossy(&shown.stdout);
+    assert!(stdout.contains("podman") && stdout.contains("buildah"));
+
+    assert!(invoke(home, &["hp", "xdg-ignore", "remove", "podman"])
+        .status
+        .success());
+    let settings = fs::read_to_string(config(home, "hp").join("opencode-profile.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(value["xdg_ignore"], serde_json::json!(["buildah"]));
+    assert!(!invoke(home, &["hp", "xdg-ignore", "add", "../bad"])
+        .status
+        .success());
+    assert!(!invoke(home, &["hp", "xdg-ignore", "remove", "podman"])
+        .status
+        .success());
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_xdg_ignore_keeps_listed_tools_on_host_xdg() {

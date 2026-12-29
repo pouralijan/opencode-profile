@@ -103,7 +103,7 @@ opencode-profile remove --help
 
 Use `help COMMAND` to inspect launcher help unambiguously. Use `--` after the profile name when forwarding options to another program.
 
-For every profile-scoped command, the profile name may come first: `opencode-profile hp create`, `opencode-profile hp show`, `opencode-profile hp apps`, `opencode-profile hp clean --data containers`, `opencode-profile hp run`, `opencode-profile hp desktop`, `opencode-profile hp service status`, `opencode-profile hp exec -- PROGRAM ARG...`, `opencode-profile hp skills show`, `opencode-profile hp clone work`, and `opencode-profile hp remove`. Names that match a top-level command still work with the canonical `COMMAND PROFILE` order. Global commands (`list`, `services`, `auth`, `doctor`, `help`) do not take a profile prefix.
+For every profile-scoped command, the profile name may come first: `opencode-profile hp create`, `opencode-profile hp show`, `opencode-profile hp apps`, `opencode-profile hp clean --data containers`, `opencode-profile hp run`, `opencode-profile hp desktop`, `opencode-profile hp service status`, `opencode-profile hp exec -- PROGRAM ARG...`, `opencode-profile hp skills show`, `opencode-profile hp xdg-ignore add podman`, `opencode-profile hp clone work`, and `opencode-profile hp remove`. Names that match a top-level command still work with the canonical `COMMAND PROFILE` order. Global commands (`list`, `services`, `auth`, `doctor`, `help`) do not take a profile prefix.
 
 Names must contain 1–64 ASCII letters, digits, hyphens, or underscores and start with a letter or digit. Paths are resolved from the invoking environment: `HOME` must be set and XDG homes must resolve to absolute paths.
 
@@ -274,6 +274,17 @@ Some tools share system-wide data unnecessarily when they read the profile's `XD
 ```
 
 Listed tools run with the invoking environment's original `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` instead of the profile ones (variables unset in the invoking environment stay unset). The launcher prepends per-profile shims under `$XDG_STATE_HOME/opencode-profile/profiles/NAME/xdg-ignore-bin` to `PATH`, so this applies both to direct `exec` calls and to shells and processes OpenCode spawns. Absolute-path invocations are not intercepted. Restart the profile service after changing `xdg_ignore` so its `PATH` includes the shims. Malformed JSON, invalid tool names, and symlinked settings or shim paths fail closed. This setting is Unix-only.
+
+Show, add, or remove tools with the CLI (the profile may come first):
+
+```bash
+opencode-profile xdg-ignore hp
+opencode-profile xdg-ignore hp show
+opencode-profile hp xdg-ignore add podman buildah
+opencode-profile hp xdg-ignore remove podman
+```
+
+The commands update `$OPENCODE_CONFIG_DIR/opencode-profile.json` and preserve other keys in that file.
 
 ### Manage profile-local skills
 

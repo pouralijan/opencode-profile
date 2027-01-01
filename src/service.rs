@@ -1,5 +1,9 @@
 //! Ownership checks and serialization around OpenCode's native service manager.
-use crate::{cli::ServiceAction, process::profile_command, profile::Profile};
+use crate::{
+    cli::ServiceAction,
+    process::{child_command, ChildPurpose},
+    profile::Profile,
+};
 use anyhow::{bail, Context, Result};
 use fs2::FileExt;
 use serde_json::{json, Value};
@@ -34,7 +38,7 @@ fn regular(path: &Path) -> Result<bool> {
     }
 }
 
-fn lock(profile: &Profile) -> Result<File> {
+pub(crate) fn lock(profile: &Profile) -> Result<File> {
     directory(profile.state.parent().context("Invalid state root")?)?;
     let parent = profile
         .state
@@ -174,10 +178,10 @@ impl Managed {
         Ok(())
     }
 
-    fn start(&self, profile: &Profile, quiet: bool) -> Result<()> {
+    fn start(&self, command: Command, quiet: bool) -> Result<()> {
         self.provision()?;
         let port = self.port()?;
-        native(profile, "start", quiet).with_context(|| format!(
+        native(command, "start", quiet).with_context(|| format!(
             "Could not start the profile service. Ensure OpenCode supports native service commands. If port {} is occupied, stop this profile service first; only after confirming {} is absent, remove {} and start again to allocate a new port",
             port, self.record.display(), self.config.display()
         ))?;
@@ -189,7 +193,11 @@ impl Managed {
 
     fn stop(&self, profile: &Profile) -> Result<()> {
         if regular(&self.record)? {
-            native(profile, "stop", false)?;
+            native(
+                child_command(profile, "opencode", ChildPurpose::ServiceControl)?,
+                "stop",
+                false,
+            )?;
             if regular(&self.record)? {
                 bail!("Native service stop left a registration; profile directories preserved");
             }
@@ -213,8 +221,7 @@ fn create_json(path: &Path, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn native(profile: &Profile, action: &str, quiet: bool) -> Result<()> {
-    let mut command = profile_command(profile, "opencode")?;
+fn native(mut command: Command, action: &str, quiet: bool) -> Result<()> {
     command.args(["service", action]);
     if quiet {
         command.stdout(Stdio::null()).stderr(Stdio::null());
@@ -264,7 +271,10 @@ fn prepare_launch(
         None
     };
     let managed = Managed::inspect(profile)?;
-    managed.start(profile, true)?;
+    managed.start(
+        child_command(profile, "opencode", ChildPurpose::ServiceStart)?,
+        true,
+    )?;
     // Capture the validated endpoint and credentials while removal is excluded.
     // Explicit attachment cannot rediscover or resurrect a subsequently stopped service.
     managed.validate_record()?;
@@ -276,7 +286,7 @@ fn prepare_launch(
         .filter(|value| !value.is_empty())
         .context("Native service registration has no password")?;
     let url = format!("http://127.0.0.1:{}", managed.port()?);
-    let mut command = profile_command(profile, program)?;
+    let mut command = child_command(profile, program, ChildPurpose::Runtime)?;
     if let Some(path) = fresh {
         crate::desktop::seed(&path, &url, password)?;
     }
@@ -301,15 +311,23 @@ pub(crate) fn operate(profile: &Profile, action: ServiceAction) -> Result<i32> {
     let managed = Managed::inspect(profile)?;
     match action {
         ServiceAction::Autostart { .. } => unreachable!(),
-        ServiceAction::Start => managed.start(profile, false)?,
+        ServiceAction::Start => managed.start(
+            child_command(profile, "opencode", ChildPurpose::ServiceStart)?,
+            false,
+        )?,
         ServiceAction::Stop => managed.stop(profile)?,
         ServiceAction::Restart => {
+            let command = child_command(profile, "opencode", ChildPurpose::ServiceStart)?;
             managed.stop(profile)?;
-            managed.start(profile, false)?;
+            managed.start(command, false)?;
         }
         ServiceAction::Status => {
             if regular(&managed.record)? {
-                native(profile, "status", false)?;
+                native(
+                    child_command(profile, "opencode", ChildPurpose::ServiceControl)?,
+                    "status",
+                    false,
+                )?;
             } else {
                 println!("Service '{}' is stopped", profile.name);
             }
@@ -336,7 +354,7 @@ fn snapshot_checked(profile: &Profile) -> Result<&'static str> {
     if !regular(&managed.record)? {
         return Ok("stopped");
     }
-    let output = profile_command(profile, "opencode")?
+    let output = child_command(profile, "opencode", ChildPurpose::ServiceControl)?
         .args(["service", "status"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

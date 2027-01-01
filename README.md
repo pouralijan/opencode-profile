@@ -77,6 +77,8 @@ opencode-profile <COMMAND>
 | `create` | `create NAME` | Create a fresh, independent profile |
 | `list` | `list` | List profiles and directory readiness |
 | `show` | `show NAME` | Show profile paths and readiness |
+| `apps` | `apps NAME` | List profile application directories with sizes |
+| `clean` | `clean NAME --data\|--cache\|--state\|--config APP [--yes]` | Remove selected application directories (dry-run without `--yes`) |
 | `run` | `run NAME [-- OPENCODE_ARGS...]` | Start or reuse the profile's persistent service |
 | `desktop` | `desktop NAME [--manual]` | Version-pinned private server setup, or assisted launch |
 | `service` | `service NAME start\|status\|stop\|restart` | Manage a profile's service |
@@ -84,6 +86,8 @@ opencode-profile <COMMAND>
 | `services` | `services` | List runtime health and autostart status for all known profiles |
 | `auth` | `auth` | Credential-free configured authentication overview (not provider validation) |
 | `exec` | `exec NAME "COMMAND"` or `exec NAME -- PROGRAM ARG...` | Run a command in a profile environment |
+| `env` | `env NAME list\|add KEY [VALUE]\|remove KEY` | Manage a profile's `.env` without listing values |
+| `skills` | `skills NAME [ACTION [COLLECTION]]` | Show supported skills and manage profile installs |
 | `clone` | `clone SOURCE DESTINATION` | Copy safe display/model preferences into a new profile |
 | `remove` | `remove NAME [--yes]` | Delete all four profile directories |
 | `doctor` | `doctor` | Show OpenCode's location, roots, and profile readiness |
@@ -100,7 +104,11 @@ opencode-profile remove --help
 
 Use `help COMMAND` to inspect launcher help unambiguously. Use `--` after the profile name when forwarding options to another program.
 
+For every profile-scoped command, the profile name may come first: `opencode-profile hp create`, `opencode-profile hp show`, `opencode-profile hp apps`, `opencode-profile hp clean --data containers`, `opencode-profile hp run`, `opencode-profile hp desktop`, `opencode-profile hp service status`, `opencode-profile hp exec -- PROGRAM ARG...`, `opencode-profile hp env list`, `opencode-profile hp skills show`, `opencode-profile hp xdg-ignore add podman`, `opencode-profile hp clone work`, and `opencode-profile hp remove`. Names that match a top-level command still work with the canonical `COMMAND PROFILE` order. Global commands (`list`, `services`, `auth`, `doctor`, `help`) do not take a profile prefix.
+
 Names must contain 1–64 ASCII letters, digits, hyphens, or underscores and start with a letter or digit. Paths are resolved from the invoking environment: `HOME` must be set and XDG homes must resolve to absolute paths.
+
+`apps NAME` lists top-level application directories across the four profile roots with recursive sizes; it never follows symlinks. `clean NAME` selects explicit application directories per root, refuses symlinks and invalid names, and only prints what would be removed unless `--yes` is passed. Some tools (for example rootless Podman) leave files under subordinate UIDs that cannot be removed directly; run their own reset command (`podman system reset`) before cleaning their directory.
 
 `create` always starts fresh and reads no existing configuration. `clone` copies only `$schema`, `theme`, `model`, and `small_model` string preferences from another `opencode-profile` profile. It does not copy plugins, commands, agents, other config keys, auth, data, or autostart units. Review and transfer any extra configuration yourself. `remove` disables and cleans up any owned autostart unit, then stops the profile's managed service before deleting config, data, state, and cache; failed cleanup, shutdown, or ownership checks preserve the profile directories. Without `--yes`, removal requires an interactive terminal and typing the profile name.
 
@@ -179,7 +187,7 @@ opencode-profile service hp stop
 
 `stop` is a success when already stopped. `restart` and `stop` affect all clients using that profile. After a stop, a new `run` starts the service again. Lifecycle operations and removal are serialized by a profile-state lock; clients attach to a captured endpoint without discovery fallback, so a client racing with removal fails rather than resurrecting the service.
 
-The service keeps the environment from its startup. To change feature flags, inherited provider tokens, or other startup settings, restart it with the desired environment:
+The service keeps the environment from its startup. Use the [profile's `.env`](#profile-environment-variables) to save settings. For variables not set there, restart with the desired environment:
 
 ```sh
 OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_ENABLE_EXA=1 \
@@ -213,7 +221,7 @@ loginctl enable-linger "$USER"
 
 This is a separate account-level choice and may require administrator authorization. Boot startup also requires the launcher and profile storage to be accessible before login. No autostart is installed merely by creating or running a profile.
 
-Each profile gets a private unit under its config directory at `autostart/opencode-profile-NAME-HASH.service`; the hash distinguishes the four effective XDG roots. The unit captures the launcher's absolute executable path, HOME, PATH, and the four base XDG homes. **API keys, provider tokens, service passwords, and arbitrary environment variables are not written into units.** Authenticate inside each profile normally.
+Each profile gets a private unit under its config directory at `autostart/opencode-profile-NAME-HASH.service`; the hash distinguishes the four effective XDG roots. The unit captures the launcher's absolute executable path, HOME, PATH, and the four base XDG homes. **API keys, provider tokens, service passwords, and arbitrary environment variables are not written into units.** The launcher reads the profile's `.env` when the service starts, including at autostart.
 
 The non-secret boolean flags `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` and `OPENCODE_ENABLE_EXA` can be captured explicitly when enabling:
 
@@ -256,6 +264,89 @@ OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_ENABLE_EXA=1 opencode-p
 
 `exec` is an explicit escape hatch, **not a sandbox**: it does not validate commands, ensure a managed service, or enforce service attachment. Prefer `run` for OpenCode itself. Commands can still access your home, network, inherited credentials, and shell startup files; installers must honor the profile environment. For oh-my-opencode-slim, `--background-subagents=no` avoids editing shared shell startup files; supply the required flags on the service's first launch or restart it with those flags.
 
+### Profile environment variables
+
+```sh
+opencode-profile env hp add OPENCODE_ENABLE_EXA 1
+opencode-profile hp env add API_TOKEN < ~/.secrets/hp-token
+opencode-profile env hp list
+opencode-profile env hp remove API_TOKEN
+opencode-profile service hp restart
+```
+
+`add` replaces an existing value. `list` prints names only, and `remove` is a no-op if the name isn't saved. Omit `VALUE` to read it from a pipe or file instead of putting a secret in shell history or process arguments. One final line ending is stripped from stdin. Use `""` for an explicit empty value.
+
+The file is created on first `add` at `$XDG_CONFIG_HOME/opencode-profile/profiles/NAME/.env` (`~/.config` by default). It stores plaintext and must be owner-only on Unix (`chmod 600`). It accepts UTF-8 `KEY=value` lines, blank lines, and whole-line `#` comments. Unquoted and single-quoted values are literal; double quotes use JSON string escaping. The launcher never sources the file or expands `$VAR`. `clone` does not copy it.
+
+Saved variables override inherited ones for OpenCode launches, Desktop, `exec`, and service startup (including autostart). Service status and stop, and the external skills installer, do not load the profile's `.env`. Removing a variable restores normal inheritance. Launcher-controlled variables such as `HOME`, `PATH`, the four XDG homes, and OpenCode profile and service routing variables are reserved. Edits do not restart an existing service: run `opencode-profile service NAME restart` to apply them there.
+
+### Ignore profile XDG homes for specific tools
+
+Some tools share system-wide data unnecessarily when they read the profile's `XDG_*` variables (for example Podman writing container storage under a profile's data directory). Add an optional profile settings file at `$OPENCODE_CONFIG_DIR/opencode-profile.json`:
+
+```json
+{
+  "xdg_ignore": ["podman", "buildah"]
+}
+```
+
+Listed tools run with the invoking environment's original `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, and `XDG_CACHE_HOME` instead of the profile ones (variables unset in the invoking environment stay unset). The launcher prepends per-profile shims under `$XDG_STATE_HOME/opencode-profile/profiles/NAME/xdg-ignore-bin` to `PATH`, so this applies both to direct `exec` calls and to shells and processes OpenCode spawns. Absolute-path invocations are not intercepted. Restart the profile service after changing `xdg_ignore` so its `PATH` includes the shims. Malformed JSON, invalid tool names, and symlinked settings or shim paths fail closed. This setting is Unix-only.
+
+Show, add, or remove tools with the CLI (the profile may come first):
+
+```bash
+opencode-profile xdg-ignore hp
+opencode-profile xdg-ignore hp show
+opencode-profile hp xdg-ignore add podman buildah
+opencode-profile hp xdg-ignore remove podman
+```
+
+The commands update `$OPENCODE_CONFIG_DIR/opencode-profile.json` and preserve other keys in that file.
+
+### Manage profile-local skills
+
+`opencode-profile skills NAME` shows the supported collections, **mattpocock**
+and **RTK**, and whether each is installed for that profile. It doesn't install
+anything. Use `install COLLECTION` to install one, `uninstall COLLECTION` to
+remove it, or `show` to list the individual skills already present.
+
+For remote collections, `opencode-profile skills NAME install COLLECTION` runs the official skills.sh installer
+(`npx -y skills@latest add SOURCE -a opencode -g -y`) with a temporary home
+inside the profile. `COLLECTION` is `OWNER` (meaning
+source `OWNER/skills`, installed under `$OPENCODE_CONFIG_DIR/skills/OWNER`) or
+`OWNER/REPO` (installed under `$OPENCODE_CONFIG_DIR/skills/OWNER/REPO`). The copied skill folders are moved into that profile skills source;
+your shared `~/.agents/skills` is not touched. `skills NAME update COLLECTION`
+safely re-adds a collection using the same installer. Remote installs and updates need Node.js
+(`npx`) and network access.
+An unmanaged destination is refused, except a directory that only groups managed
+`OWNER/REPO` collections. An `OWNER` and its `OWNER/REPO` collections can coexist:
+updating or removing either leaves the others alone, and an update with a path
+collision is refused without replacing the installed collection.
+`skills NAME uninstall COLLECTION` only removes a managed collection.
+`skills NAME show` (or `list`)
+lists profile-local skill directories containing `SKILL.md`, without following
+symlinks. Showing and uninstalling work offline. `update` defaults to
+`mattpocock` if no collection is given.
+Action-first order (`skills ACTION NAME [COLLECTION]`) still works.
+
+```sh
+opencode-profile skills hp
+opencode-profile skills hp install mattpocock
+opencode-profile skills hp install RTK
+opencode-profile skills hp install owner/repo
+opencode-profile skills hp show
+opencode-profile skills hp update mattpocock
+opencode-profile skills hp uninstall mattpocock
+```
+
+For [RTK](https://github.com/rtk-ai/rtk), install the bundled skill with
+`opencode-profile skills hp install RTK` (`rtk` and the GitHub URL also work).
+Use `skills hp update rtk` to refresh it from the installed `opencode-profile`
+version, or `skills hp uninstall RTK` to remove it. No Node.js or network access
+is needed for these operations. Install the `rtk` binary separately and make sure
+it's on the profile service's `PATH`. The skill teaches the agent when to use
+`rtk`; it does not install a plugin or rewrite shell commands automatically.
+
 ## Profile paths and isolation
 
 Profiles use `$XDG_CONFIG_HOME/opencode-profile/profiles/NAME` and `$XDG_DATA_HOME/opencode-profile/profiles/NAME`. State and cache use matching roots under `$XDG_STATE_HOME` and `$XDG_CACHE_HOME`. Defaults are `~/.config`, `~/.local/share`, `~/.local/state`, and `~/.cache`. Existing `opencode-multi` profiles are **not** detected, imported, or accessed automatically.
@@ -288,8 +379,10 @@ For optional **manual config-only migration**, run `opencode-profile create NAME
 - `src/main.rs`: parse arguments, report errors, and exit.
 - `src/cli.rs`: command definitions and help text.
 - `src/app.rs`: command dispatch and interactive removal confirmation.
+- `src/app/app_dirs.rs`: profile app-directory discovery and safe cleanup.
 - `src/profile.rs`: profile roots, validation, lifecycle, and safe clone settings.
-- `src/process.rs`: OpenCode route validation, profile environment, and child execution.
+- `src/profile_env.rs`: profile-local `.env` loading and updates.
+- `src/process.rs`: OpenCode route validation, child environment policy, and execution.
 - `src/service.rs`: service ownership, per-profile lifecycle locking, and authenticated client attachment.
 - `src/autostart.rs`: owned systemd user units, safe environment capture, and autostart cleanup.
 - `src/output.rs`: tables, icons, and terminal colors.

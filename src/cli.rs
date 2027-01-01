@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
     version,
     about = "Manage isolated OpenCode profiles and run commands in their environment",
     long_about = "Manage independent OpenCode config, data, state, and cache directories.\nUse run to reuse one persistent native service per profile; use service\nto manage its lifecycle and exec as an unmanaged escape hatch.\nNeither command is a filesystem or network sandbox.",
-    after_help = "Examples:\n  opencode-profile create hp\n  opencode-profile run hp\n  opencode-profile run hp -- auth login\n  opencode-profile exec hp \"bunx oh-my-opencode-slim@latest install --no-tui --background-subagents=no\"\n\nUse 'opencode-profile <COMMAND> --help' for command details."
+    after_help = "Examples:\n  opencode-profile create hp\n  opencode-profile run hp\n  opencode-profile hp run\n  opencode-profile hp skills show\n  opencode-profile run hp -- auth login\n  opencode-profile exec hp \"bunx oh-my-opencode-slim@latest install --no-tui --background-subagents=no\"\n\nA profile name may precede any profile-scoped command: create, show, apps,\nclean, run, desktop, service, exec, env, skills, xdg-ignore, clone, or remove.\nUse 'opencode-profile <COMMAND> --help' for command details."
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -35,6 +35,35 @@ pub(crate) enum Action {
     Show {
         /// Existing profile name.
         name: String,
+    },
+    /// List top-level application directories inside a profile's roots with sizes.
+    Apps {
+        /// Existing profile name.
+        name: String,
+    },
+    /// Remove selected application directories from a profile (dry-run without --yes).
+    #[command(
+        long_about = "List what would be removed by default; pass --yes to delete. Select at\nleast one application with --data, --cache, --state, or --config. Only direct\nnon-symlink application directories inside existing non-symlink profile roots\nare removed.",
+        after_help = "Examples:\n  opencode-profile apps hp\n  opencode-profile clean hp --data containers\n  opencode-profile clean hp --data containers --cache opencode --yes"
+    )]
+    Clean {
+        /// Existing profile name.
+        name: String,
+        /// Application directory under the profile data root (repeatable).
+        #[arg(long = "data", value_name = "APP")]
+        data: Vec<String>,
+        /// Application directory under the profile cache root (repeatable).
+        #[arg(long = "cache", value_name = "APP")]
+        cache: Vec<String>,
+        /// Application directory under the profile state root (repeatable).
+        #[arg(long = "state", value_name = "APP")]
+        state: Vec<String>,
+        /// Application directory under the profile config root (repeatable).
+        #[arg(long = "config", value_name = "APP")]
+        config: Vec<String>,
+        /// Delete instead of only listing what would be removed.
+        #[arg(long)]
+        yes: bool,
     },
     /// Launch OpenCode using a profile's persistent native service.
     #[command(
@@ -93,6 +122,44 @@ pub(crate) enum Action {
         )]
         args: Vec<String>,
     },
+    /// Manage variables in the profile's .env file.
+    #[command(
+        after_help = "Examples:\n  opencode-profile env hp list\n  opencode-profile hp env add OPENCODE_ENABLE_EXA 1\n  opencode-profile env hp add API_TOKEN < /path/to/private/token\n  opencode-profile hp env remove API_TOKEN\n\nList prints names only. Restart the profile service to pick up .env changes."
+    )]
+    Env {
+        /// Existing profile name.
+        name: String,
+        #[command(subcommand)]
+        action: EnvAction,
+    },
+    /// Manage profile-local skills.
+    #[command(
+        long_about = "Manage profile-local skills. Pass only PROFILE to see the supported\ncollections (mattpocock and RTK) and their installation status. Use show\nto list individual installed skills. Install and uninstall take a collection\nname. Remote OWNER and OWNER/REPO collections need Node.js (npx) and\nnetwork access to install or update. RTK is bundled and installs offline.",
+        after_help = "Examples:\n  opencode-profile skills hp\n  opencode-profile skills hp install mattpocock\n  opencode-profile skills hp install RTK\n  opencode-profile skills hp show\n  opencode-profile skills hp update mattpocock\n  opencode-profile skills hp uninstall RTK\n\nAction-first order (skills ACTION PROFILE [COLLECTION]) is also accepted."
+    )]
+    Skills {
+        /// PROFILE ACTION [COLLECTION]; e.g. hp add mattpocock or hp show.
+        #[arg(
+            value_name = "SKILLS_ARGS",
+            required = true,
+            num_args = 1..,
+            trailing_var_arg = true,
+            allow_hyphen_values = true
+        )]
+        args: Vec<String>,
+    },
+    /// Show or change tools that ignore profile XDG homes.
+    #[command(
+        long_about = "Show or change the profile's xdg_ignore list. Listed executables keep the\ninvoking environment's XDG_CONFIG_HOME, XDG_DATA_HOME, XDG_STATE_HOME, and\nXDG_CACHE_HOME instead of the profile-owned directories.\nRestart the profile service after changing the list so its PATH includes the shims.",
+        after_help = "Examples:\n  opencode-profile xdg-ignore hp\n  opencode-profile hp xdg-ignore add podman buildah\n  opencode-profile hp xdg-ignore remove podman\n  opencode-profile hp xdg-ignore show"
+    )]
+    XdgIgnore {
+        /// Existing profile name.
+        name: String,
+        /// Action; omitted means show.
+        #[command(subcommand)]
+        action: Option<XdgIgnoreAction>,
+    },
     /// Create a new profile with only safe display/model preferences from another.
     #[command(
         after_help = "Copies only string theme, model, and small_model settings with the default schema.\nPlugins, provider settings, credentials, and data are not copied.\n\nExample: opencode-profile clone hp work"
@@ -116,6 +183,39 @@ pub(crate) enum Action {
     },
     /// Show OpenCode's location, profile roots, and readiness (not authentication).
     Doctor,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum EnvAction {
+    /// List saved variable names without showing their values.
+    List,
+    /// Add or replace a variable.
+    Add {
+        key: String,
+        /// Omit to read a UTF-8 value from redirected or piped stdin.
+        #[arg(allow_hyphen_values = true)]
+        value: Option<String>,
+    },
+    /// Remove a saved variable.
+    Remove { key: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum XdgIgnoreAction {
+    /// Show tools that ignore profile XDG homes.
+    Show,
+    /// Add executable names to the ignored list.
+    Add {
+        /// Executable names to add.
+        #[arg(required = true, value_name = "TOOL")]
+        tools: Vec<String>,
+    },
+    /// Remove executable names from the ignored list.
+    Remove {
+        /// Executable names to remove.
+        #[arg(required = true, value_name = "TOOL")]
+        tools: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]

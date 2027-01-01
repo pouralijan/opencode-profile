@@ -255,6 +255,9 @@ if [ "${1:-}" = service ]; then
                 [ ! -f "$XDG_STATE_HOME/fake-starts" ] || read -r count < "$XDG_STATE_HOME/fake-starts"
                 count=$((count + 1))
                 printf '%s\n' "$count" > "$XDG_STATE_HOME/fake-starts"
+                if [ -f "$HOME/observe-profile-env" ]; then
+                    printf '%s' "${TEST_PROFILE_VALUE-}" > "$XDG_STATE_HOME/fake-start-env"
+                fi
                 port=49374
                 if [ -f "$OPENCODE_CONFIG_DIR/service.json" ]; then
                     port=$(sed -n 's/.*"port":[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$OPENCODE_CONFIG_DIR/service.json")
@@ -264,6 +267,9 @@ if [ "${1:-}" = service ]; then
             fi
             ;;
         status)
+            if [ -f "$HOME/observe-profile-env" ]; then
+                printf '%s' "${TEST_PROFILE_VALUE-}" > "$XDG_STATE_HOME/fake-status-env"
+            fi
             if [ -f "$record" ] && [ ! -f "$XDG_STATE_HOME/fake-stale" ]; then
                 sed -n 's/.*"url":"\([^"]*\)".*/\1/p' "$record"
             else
@@ -272,6 +278,9 @@ if [ "${1:-}" = service ]; then
             ;;
         stop)
             [ ! -f "$XDG_STATE_HOME/fake-stop-fail" ] || exit 17
+            if [ -f "$HOME/observe-profile-env" ]; then
+                printf '%s' "${TEST_PROFILE_VALUE-}" > "$XDG_STATE_HOME/fake-stop-env"
+            fi
             rm -f "$record"
             ;;
         *) exit 2 ;;
@@ -302,6 +311,9 @@ if [ -f "$HOME/pause-client" ]; then
     read -r release
 fi
 printf 'CONFIG=%s\nDATA=%s\nSTATE=%s\nCACHE=%s\nXDG_CONFIG=%s\n' "$OPENCODE_CONFIG_DIR" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME"
+if [ -f "$HOME/observe-profile-env" ]; then
+    printf '%s' "${TEST_PROFILE_VALUE-}" > "$XDG_STATE_HOME/fake-client-env"
+fi
 local=0
 case "${1:-}" in debug|--help|-h|--version|-v) local=1 ;; esac
 attached=0
@@ -344,6 +356,211 @@ fn fake_command(home: &Path, path: &str, args: &[&str]) -> Command {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_CACHE_HOME", home.join("cache"));
     command
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_env_crud_isolation_and_clone() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let path = install_fake_opencode(home);
+    let run = |args: &[&str]| {
+        let output = invoke(home, args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        output.stdout
+    };
+    for name in ["one", "two"] {
+        run(&["create", name]);
+    }
+    let file = config(home, "one").join(".env");
+    assert!(run(&["env", "one", "list"]).is_empty());
+    assert!(!file.exists());
+    let literal = "  a #b = 'c' \"d\" \\ $HOME  ";
+    run(&["env", "one", "add", "TEST_PROFILE_VALUE", literal]);
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    run(&["one", "env", "add", "AAA", "not-listed"]);
+    assert_eq!(run(&["one", "env", "list"]), b"AAA\nTEST_PROFILE_VALUE\n");
+    let exec = |name| {
+        let output = fake_command(
+            home,
+            &path,
+            &[
+                "exec",
+                name,
+                "--",
+                "sh",
+                "-c",
+                "printf '%s' \"$TEST_PROFILE_VALUE\"",
+            ],
+        )
+        .env("TEST_PROFILE_VALUE", "inherited")
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output.stdout
+    };
+    assert_eq!(exec("one"), literal.as_bytes());
+    assert_eq!(exec("two"), b"inherited");
+    let input = home.join("stdin");
+    fs::write(&input, "updated ☃\r\n").unwrap();
+    let output = fake_command(home, &path, &["env", "one", "add", "TEST_PROFILE_VALUE"])
+        .stdin(Stdio::from(fs::File::open(input).unwrap()))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(exec("one"), "updated ☃".as_bytes());
+    run(&["clone", "one", "fresh"]);
+    assert!(!config(home, "fresh").join(".env").exists());
+    assert_eq!(exec("fresh"), b"inherited");
+    for key in ["AAA", "TEST_PROFILE_VALUE", "TEST_PROFILE_VALUE"] {
+        run(&["env", "one", "remove", key]);
+    }
+    assert!(run(&["env", "one", "list"]).is_empty());
+    assert_eq!(exec("one"), b"inherited");
+}
+
+#[cfg(unix)]
+#[test]
+fn profile_env_launches_and_invalid_restart() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let path = install_fake_opencode(home);
+    install_fake_desktop(home);
+    fs::write(home.join("observe-profile-env"), "").unwrap();
+    let call = |args: &[&str]| {
+        fake_command(home, &path, args)
+            .env("TEST_PROFILE_VALUE", "inherited")
+            .output()
+            .unwrap()
+    };
+    let ok = |args: &[&str]| {
+        let output = call(args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    };
+    ok(&["create", "hp"]);
+    ok(&["env", "hp", "add", "TEST_PROFILE_VALUE", "first"]);
+    let s = state(home, "hp");
+    for value in ["first", "updated"] {
+        ok(&["env", "hp", "add", "TEST_PROFILE_VALUE", value]);
+        let output = call(&["run", "hp", "--", "models"]);
+        assert_eq!(output.status.code(), Some(23), "{output:?}");
+        assert_eq!(
+            fs::read_to_string(s.join("fake-client-env")).unwrap(),
+            value
+        );
+        assert_eq!(
+            fs::read_to_string(s.join("fake-start-env")).unwrap(),
+            "first"
+        );
+    }
+    assert_eq!(fs::read_to_string(s.join("fake-starts")).unwrap(), "1\n");
+    let _release = DesktopRelease(home);
+    ok(&["desktop", "hp", "--manual"]);
+    wait_for_desktop_marker(&home.join("desktop-ready"));
+    assert_eq!(
+        fs::read_to_string(home.join("desktop-profile-env")).unwrap(),
+        "updated"
+    );
+    ok(&["service", "hp", "restart"]);
+    assert_eq!(
+        fs::read_to_string(s.join("fake-start-env")).unwrap(),
+        "updated"
+    );
+    assert_eq!(fs::read_to_string(s.join("fake-starts")).unwrap(), "2\n");
+
+    for args in [&["service", "hp", "status"][..], &["services"][..]] {
+        let observed = s.join("fake-status-env");
+        let _ = fs::remove_file(&observed);
+        ok(args);
+        assert_eq!(fs::read_to_string(observed).unwrap(), "inherited");
+    }
+    assert_eq!(
+        fs::read_to_string(s.join("fake-stop-env")).unwrap(),
+        "inherited"
+    );
+
+    let file = config(home, "hp").join(".env");
+    fs::write(&file, "OPENCODE_SERVICE_TEST=do-not-disclose\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let rejects = |args: &[&str]| {
+        let output = call(args);
+        assert!(!output.status.success(), "{args:?}");
+        for bytes in [&output.stdout, &output.stderr] {
+            assert!(!String::from_utf8_lossy(bytes).contains("do-not-disclose"));
+        }
+    };
+    let record = s.join("opencode/service.json");
+    let old_record = fs::read(&record).unwrap();
+    rejects(&["service", "hp", "restart"]);
+    assert_eq!(fs::read(&record).unwrap(), old_record);
+    ok(&["service", "hp", "status"]);
+    ok(&["service", "hp", "stop"]);
+    assert!(!record.exists());
+
+    let target = home.join("env-target");
+    fs::rename(&file, &target).unwrap();
+    fs::write(&target, "TEST_PROFILE_VALUE=do-not-disclose\n").unwrap();
+    symlink(&target, &file).unwrap();
+    rejects(&["env", "hp", "list"]);
+    rejects(&["env", "hp", "add", "TEST_PROFILE_VALUE", "replacement"]);
+    assert_eq!(
+        fs::read(&target).unwrap(),
+        b"TEST_PROFILE_VALUE=do-not-disclose\n"
+    );
+    rejects(&[
+        "exec",
+        "hp",
+        "--",
+        "sh",
+        "-c",
+        "echo \"$TEST_PROFILE_VALUE\"",
+    ]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn profile_env_autostart_keeps_values_out_of_units() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    let path = install_fake_opencode(home);
+    install_fake_systemctl(home);
+    for marker in ["simulate-unit-callback", "observe-profile-env"] {
+        fs::write(home.join(marker), "").unwrap();
+    }
+    for args in [
+        &["create", "hp"][..],
+        &[
+            "env",
+            "hp",
+            "add",
+            "TEST_PROFILE_VALUE",
+            "unit-secret-sentinel",
+        ],
+        &["service", "hp", "autostart", "enable"],
+    ] {
+        let output = fake_command(home, &path, args)
+            .env_remove("TEST_PROFILE_VALUE")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(state(home, "hp").join("fake-start-env")).unwrap(),
+        "unit-secret-sentinel"
+    );
+    let files = unit_files(home, "hp");
+    assert_eq!(files.len(), 1);
+    let unit = fs::read_to_string(&files[0]).unwrap();
+    assert!(!unit.contains("TEST_PROFILE_VALUE"));
+    assert!(!unit.contains("unit-secret-sentinel"));
 }
 
 #[cfg(unix)]
@@ -446,6 +663,9 @@ trap 'touch "$HOME/desktop-done"' EXIT
 [ "${OPENCODE_SERVER_PASSWORD+x}" != x ] || exit 73
 printf '%s\n' "$OPENCODE_PROFILE" >> "$HOME/desktop-calls"
 printf 'CONFIG=%s\nDATA=%s\nSTATE=%s\nCACHE=%s\nXDG_CONFIG=%s\n' "$OPENCODE_CONFIG_DIR" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" > "$HOME/desktop-env"
+if [ -f "$HOME/observe-profile-env" ]; then
+    printf '%s' "${TEST_PROFILE_VALUE-}" > "$HOME/desktop-profile-env"
+fi
 echo desktop-stdout
 echo desktop-stderr >&2
 touch "$HOME/desktop-ready"
@@ -847,6 +1067,131 @@ exit 23
     }
 }
 
+#[test]
+fn xdg_ignore_command_lists_adds_and_removes_tools() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+
+    let empty = invoke(home, &["hp", "xdg-ignore"]);
+    assert!(empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stdout).contains("No tools ignore"));
+
+    assert!(
+        invoke(home, &["hp", "xdg-ignore", "add", "podman", "buildah"])
+            .status
+            .success()
+    );
+    let shown = invoke(home, &["xdg-ignore", "hp", "show"]);
+    assert!(shown.status.success());
+    let stdout = String::from_utf8_lossy(&shown.stdout);
+    assert!(stdout.contains("podman") && stdout.contains("buildah"));
+
+    assert!(invoke(home, &["hp", "xdg-ignore", "remove", "podman"])
+        .status
+        .success());
+    let settings = fs::read_to_string(config(home, "hp").join("opencode-profile.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&settings).unwrap();
+    assert_eq!(value["xdg_ignore"], serde_json::json!(["buildah"]));
+    assert!(!invoke(home, &["hp", "xdg-ignore", "add", "../bad"])
+        .status
+        .success());
+    assert!(!invoke(home, &["hp", "xdg-ignore", "remove", "podman"])
+        .status
+        .success());
+}
+
+#[cfg(unix)]
+#[test]
+fn exec_xdg_ignore_keeps_listed_tools_on_host_xdg() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    for tool in ["ignored-tool", "other-tool"] {
+        let path = bin.join(tool);
+        fs::write(
+            &path,
+            r#"#!/bin/sh
+printf 'ARGS=%s\n' "$*"
+printf 'CONFIG=%s\nDATA=%s\nSTATE=%s\nCACHE=%s\n' "${XDG_CONFIG_HOME-unset}" "${XDG_DATA_HOME-unset}" "${XDG_STATE_HOME-unset}" "${XDG_CACHE_HOME-unset}"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let settings = config(home, "hp").join("opencode-profile.json");
+    fs::write(&settings, r#"{"xdg_ignore":["ignored-tool","other-tool"]}"#).unwrap();
+    let run = |args: &[&str]| fake_command(home, &path, args).output().unwrap();
+    let host_xdg = format!(
+        "ARGS=hello world\nCONFIG={}\nDATA={}\nSTATE={}\nCACHE={}\n",
+        home.join("config").display(),
+        home.join("data").display(),
+        home.join("state").display(),
+        home.join("cache").display(),
+    );
+    let output = run(&["exec", "hp", "--", "ignored-tool", "hello world"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), host_xdg);
+    let shell_output = run(&["exec", "hp", "ignored-tool hello world"]);
+    assert!(shell_output.status.success());
+    assert_eq!(String::from_utf8(shell_output.stdout).unwrap(), host_xdg);
+    let profile_xdg = format!(
+        "CONFIG={}\nDATA={}\nSTATE={}\nCACHE={}\n",
+        config(home, "hp").join(".xdg").display(),
+        data(home, "hp").display(),
+        state(home, "hp").display(),
+        home.join("cache/opencode-profile/profiles/hp").display(),
+    );
+    let output = run(&["exec", "hp", "--", "other-tool"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .starts_with("ARGS=\n"));
+    // Removing a tool from the list drops its stale shim even while other shims remain.
+    fs::write(&settings, r#"{"xdg_ignore":["ignored-tool"]}"#).unwrap();
+    let output = run(&["exec", "hp", "--", "other-tool"]);
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_once('\n')
+            .unwrap()
+            .1,
+        profile_xdg
+    );
+    // An unset host XDG variable stays unset for ignored tools.
+    let output = Command::new(env!("CARGO_BIN_EXE_opencode-profile"))
+        .args(["exec", "hp", "--", "ignored-tool"])
+        .env("HOME", home)
+        .env("PATH", &path)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_STATE_HOME", home.join("state"))
+        .env_remove("XDG_CACHE_HOME")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)
+        .unwrap()
+        .contains("CACHE=unset\n"));
+    // Invalid configuration and unsafe entries fail closed.
+    fs::write(&settings, "not json").unwrap();
+    assert!(!run(&["exec", "hp", "true"]).status.success());
+    fs::write(&settings, r#"{"xdg_ignore":["../escape"]}"#).unwrap();
+    assert!(!run(&["exec", "hp", "true"]).status.success());
+    fs::write(&settings, r#"{"xdg_ignore":[]}"#).unwrap();
+    assert!(run(&["exec", "hp", "true"]).status.success());
+    let target = home.join("settings-target.json");
+    fs::write(&target, r#"{"xdg_ignore":[]}"#).unwrap();
+    fs::remove_file(&settings).unwrap();
+    std::os::unix::fs::symlink(&target, &settings).unwrap();
+    assert!(!run(&["exec", "hp", "true"]).status.success());
+}
+
 #[cfg(unix)]
 #[test]
 fn exec_rejects_symlinked_profile_paths() {
@@ -861,6 +1206,400 @@ fn exec_rejects_symlinked_profile_paths() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(fs::read_dir(outside).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_installs_through_the_official_installer_into_the_profile() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let calls = home.join("npx-calls");
+    let npx = bin.join("npx");
+    fs::write(
+        &npx,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+mkdir -p "$HOME/.agents/skills/alpha" "$HOME/.agents/skills/beta"
+printf -- '---\nname: alpha\n---\n' > "$HOME/.agents/skills/alpha/SKILL.md"
+printf -- '---\nname: beta\n---\n' > "$HOME/.agents/skills/beta/SKILL.md"
+"#,
+            calls.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&npx, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_opencode-profile"))
+            .args(args)
+            .env("HOME", home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .output()
+            .unwrap()
+    };
+    let profile = config(home, "hp");
+    let dest = profile.join("skills/mattpocock");
+
+    let catalog = |profile_first: bool| {
+        let args = if profile_first {
+            ["hp", "skills"]
+        } else {
+            ["skills", "hp"]
+        };
+        let output = run(&args);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let initial = catalog(false);
+    assert_eq!(initial, catalog(true));
+    assert_eq!(initial.matches("○ not installed").count(), 2);
+    assert!(initial.contains("mattpocock") && initial.contains("RTK"));
+    assert!(initial.contains("skills hp install") && initial.contains("skills hp uninstall"));
+    assert!(!calls.exists());
+    assert!(!profile.join("skills").exists());
+
+    let first = run(&["skills", "install", "hp", "mattpocock"]);
+    assert!(first.status.success(), "{first:?}");
+    assert!(dest.join("alpha/SKILL.md").is_file());
+    assert!(dest.join("beta/SKILL.md").is_file());
+    assert!(dest.join(".managed").is_file());
+    assert!(!profile.join(".agents").exists());
+    assert!(
+        String::from_utf8_lossy(&first.stdout).contains(dest.to_str().unwrap()),
+        "output should name the install directory"
+    );
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "-y skills@latest add mattpocock/skills -a opencode -g -y\n"
+    );
+
+    let catalog = catalog(false);
+    assert!(catalog
+        .lines()
+        .any(|line| line.contains("mattpocock") && line.contains("✓ installed")));
+    assert!(catalog
+        .lines()
+        .any(|line| line.contains("RTK") && line.contains("○ not installed")));
+    fs::write(dest.join("obsolete"), "old").unwrap();
+    assert!(run(&["skills", "update", "hp"]).status.success());
+    assert!(!dest.join("obsolete").exists());
+    let custom = profile.join("skills/custom");
+    fs::create_dir(&custom).unwrap();
+    fs::write(custom.join("SKILL.md"), "custom").unwrap();
+    let listed = run(&["skills", "list", "hp"]);
+    assert!(listed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stdout).trim(),
+        "custom\nmattpocock/alpha\nmattpocock/beta"
+    );
+    fs::remove_file(dest.join(".managed")).unwrap();
+    for action in ["install", "update", "uninstall"] {
+        assert!(!run(&["skills", action, "hp", "mattpocock"])
+            .status
+            .success());
+    }
+    assert!(dest.join("alpha/SKILL.md").is_file());
+    fs::write(dest.join(".managed"), "").unwrap();
+    assert!(run(&["skills", "uninstall", "hp", "mattpocock"])
+        .status
+        .success());
+    assert!(!dest.exists());
+    assert!(custom.join("SKILL.md").is_file());
+    assert!(run(&["skills", "uninstall", "hp", "mattpocock"])
+        .status
+        .success());
+    assert_eq!(fs::read_to_string(calls).unwrap().lines().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_accepts_profile_first_syntax_and_multiple_collections() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    assert!(invoke(
+        home,
+        &["hp", "env", "add", "SKILLS_TEST_SAVED_ONLY", "private"]
+    )
+    .status
+    .success());
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let calls = home.join("npx-calls");
+    let npx = bin.join("npx");
+    fs::write(
+        &npx,
+        format!(
+            r#"#!/bin/sh
+test -z "${{SKILLS_TEST_SAVED_ONLY+x}}" || exit 23
+printf '%s\n' "$*" >> '{}'
+mkdir -p "$HOME/.agents/skills/alpha"
+printf -- '---\nname: alpha\n---\n' > "$HOME/.agents/skills/alpha/SKILL.md"
+case "$4" in
+  overlap/skills)
+    if test -f '{}/fail'; then exit 24; fi
+    if test -f '{}/empty'; then rm -rf "$HOME/.agents/skills/alpha"; fi
+    if test -f '{}/collision'; then mkdir "$HOME/.agents/skills/repo"; fi
+    ;;
+esac
+"#,
+            calls.display(),
+            home.display(),
+            home.display(),
+            home.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&npx, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_opencode-profile"))
+            .args(args)
+            .env("HOME", home)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .output()
+            .unwrap()
+    };
+    let profile = config(home, "hp");
+
+    assert!(run(&["skills", "hp", "install", "mattpocock"])
+        .status
+        .success());
+    assert!(run(&["skills", "hp", "install", "other"]).status.success());
+    assert!(run(&["skills", "hp", "install", "owner/repo"])
+        .status
+        .success());
+    assert!(profile.join("skills/mattpocock/alpha/SKILL.md").is_file());
+    assert!(profile.join("skills/other/alpha/SKILL.md").is_file());
+    assert!(profile.join("skills/owner/repo/alpha/SKILL.md").is_file());
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "-y skills@latest add mattpocock/skills -a opencode -g -y\n\
+         -y skills@latest add other/skills -a opencode -g -y\n\
+         -y skills@latest add owner/repo -a opencode -g -y\n"
+    );
+
+    let shown = run(&["skills", "hp", "show"]);
+    assert!(shown.status.success());
+    let shown_text = String::from_utf8_lossy(&shown.stdout);
+    assert!(shown_text.contains("mattpocock/alpha"));
+    assert!(shown_text.contains("other/alpha"));
+    assert!(shown_text.contains("owner/repo/alpha"));
+    let prefixed = run(&["hp", "skills", "show"]);
+    assert!(prefixed.status.success());
+    assert_eq!(prefixed.stdout, shown.stdout);
+    assert!(run(&["hp", "show"]).status.success());
+
+    assert!(run(&["skills", "hp", "uninstall", "other"])
+        .status
+        .success());
+    assert!(!profile.join("skills/other").exists());
+    assert!(profile.join("skills/mattpocock/alpha/SKILL.md").is_file());
+    assert!(run(&["skills", "hp", "uninstall", "owner/repo"])
+        .status
+        .success());
+    assert!(!profile.join("skills/owner").exists());
+
+    let calls_before = fs::read_to_string(&calls).unwrap();
+    assert!(!run(&["skills", "hp", "install", "../escape"])
+        .status
+        .success());
+    assert_eq!(fs::read_to_string(&calls).unwrap(), calls_before);
+    assert!(!run(&["skills", "hp", "show", "extra"]).status.success());
+
+    let change = |action, collection| {
+        let output = run(&["skills", "hp", action, collection]);
+        assert!(output.status.success(), "{output:?}");
+    };
+    for (owner, child, skill, owner_first) in [
+        ("rtk", "rtk/example", "rtk/SKILL.md", true),
+        ("overlap", "overlap/repo", "alpha/SKILL.md", false),
+    ] {
+        let parent = profile.join("skills").join(owner);
+        let parent_skill = parent.join(skill);
+        let child_skill = profile.join("skills").join(child).join("alpha/SKILL.md");
+        if owner_first {
+            change("install", owner);
+            change("install", child);
+        } else {
+            change("install", child);
+            fs::remove_file(parent.join(".collections")).unwrap(); // Legacy container.
+            let manual = parent.join("manual");
+            fs::write(&manual, "unmanaged").unwrap();
+            assert!(!run(&["skills", "hp", "install", owner]).status.success());
+            assert_eq!(fs::read_to_string(&manual).unwrap(), "unmanaged");
+            fs::remove_file(manual).unwrap();
+            change("install", owner);
+        }
+        change("update", child);
+        assert!(parent_skill.is_file());
+        fs::write(&child_skill, "child").unwrap();
+        if !owner_first {
+            fs::write(&parent_skill, "previous").unwrap();
+            for trigger in ["fail", "empty", "collision"] {
+                fs::write(home.join(trigger), "").unwrap();
+                assert!(!run(&["skills", "hp", "update", owner]).status.success());
+                assert_eq!(fs::read_to_string(&parent_skill).unwrap(), "previous");
+                assert_eq!(fs::read_to_string(&child_skill).unwrap(), "child");
+                fs::remove_file(home.join(trigger)).unwrap();
+            }
+        }
+        change("update", owner);
+        assert_eq!(fs::read_to_string(&child_skill).unwrap(), "child");
+        change("uninstall", owner);
+        assert!(!parent_skill.exists());
+        assert_eq!(fs::read_to_string(&child_skill).unwrap(), "child");
+        change("install", owner);
+        change("uninstall", child);
+        assert!(!child_skill.exists());
+        assert!(parent_skill.is_file());
+        change("uninstall", owner);
+        assert!(!parent.exists());
+    }
+}
+
+#[test]
+fn skills_manages_bundled_rtk_without_an_external_installer() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    for profile in ["hp", "work"] {
+        assert!(invoke(home, &["create", profile]).status.success());
+    }
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_opencode-profile"))
+            .args(args)
+            .env("HOME", home)
+            .env("PATH", home.join("no-bin"))
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_STATE_HOME", home.join("state"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .output()
+            .unwrap()
+    };
+    let dest = config(home, "hp").join("skills/rtk");
+    let legacy_skill = dest.join("SKILL.md");
+    let skill = dest.join("rtk/SKILL.md");
+    fs::create_dir_all(&dest).unwrap();
+    fs::write(&legacy_skill, "manual").unwrap();
+    for action in ["install", "update", "uninstall"] {
+        assert!(!run(&["hp", "skills", action, "rtk"]).status.success());
+    }
+    assert_eq!(fs::read_to_string(&legacy_skill).unwrap(), "manual");
+    fs::remove_dir_all(&dest).unwrap();
+
+    let url = "https://github.com/rtk-ai/rtk";
+    let added = run(&["hp", "skills", "install", url]);
+    assert!(added.status.success(), "{added:?}");
+    assert!(dest.join(".managed").is_file());
+    let bundled = fs::read_to_string(&skill).unwrap();
+    assert!(bundled.starts_with("---\nname: rtk\ndescription:"));
+    assert!(bundled.contains("rtk git status"));
+    let shown = run(&["hp", "skills", "show"]);
+    assert!(shown.status.success(), "{shown:?}");
+    assert_eq!(shown.stdout, b"rtk/rtk\n");
+    assert!(!config(home, "work").join("skills/rtk").exists());
+    assert!(!home.join(".agents").exists());
+
+    fs::rename(&skill, &legacy_skill).unwrap();
+    fs::remove_dir(skill.parent().unwrap()).unwrap();
+    assert!(run(&["hp", "skills", "update", "rtk"]).status.success());
+    assert!(!legacy_skill.exists());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), bundled);
+    assert!(run(&["hp", "skills", "uninstall", url]).status.success());
+    assert!(!dest.exists());
+
+    let added = run(&["skills", "hp", "install", "RTK"]);
+    assert!(added.status.success(), "{added:?}");
+    for (profile, status) in [("hp", "✓ installed"), ("work", "○ not installed")] {
+        let output = run(&["skills", profile]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.contains("RTK") && line.contains(status)));
+    }
+    let removed = run(&["skills", "uninstall", "hp", "RTK"]);
+    assert!(removed.status.success(), "{removed:?}");
+    assert!(!dest.exists());
+}
+
+#[test]
+fn skills_require_existing_profiles_and_valid_arguments() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    for action in ["install", "uninstall", "list", "update"] {
+        assert!(!invoke(home, &["skills", action]).status.success());
+    }
+    for action in ["install", "uninstall", "update"] {
+        assert!(!invoke(home, &["skills", action, "missing", "rtk"])
+            .status
+            .success());
+    }
+    assert!(!invoke(home, &["skills", "hp", "extra"]).status.success());
+    assert!(!invoke(home, &["skills", "missing"]).status.success());
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    for action in ["install", "uninstall"] {
+        assert!(!invoke(home, &["skills", "hp", action]).status.success());
+    }
+    for action in ["add", "remove"] {
+        assert!(!invoke(home, &["skills", "hp", action, "rtk"])
+            .status
+            .success());
+        assert!(!invoke(home, &["skills", action, "hp", "rtk"])
+            .status
+            .success());
+    }
+    let output = invoke(home, &["skills", "list", "hp"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("No skills installed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn skills_refuse_symlinked_directories_and_skip_linked_skills() {
+    use std::os::unix::fs::symlink;
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    let outside = home.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join(".managed"), "").unwrap();
+    fs::write(outside.join("SKILL.md"), "untouched").unwrap();
+    let skills = config(home, "hp").join("skills");
+    symlink(&outside, &skills).unwrap();
+    for action in ["install", "update", "uninstall"] {
+        assert!(!invoke(home, &["skills", action, "hp", "mattpocock"])
+            .status
+            .success());
+    }
+    assert!(!invoke(home, &["skills", "list", "hp"]).status.success());
+    fs::remove_file(&skills).unwrap();
+    fs::create_dir(&skills).unwrap();
+    symlink(&outside, skills.join("mattpocock")).unwrap();
+    for action in ["install", "update", "uninstall"] {
+        assert!(!invoke(home, &["skills", action, "hp", "mattpocock"])
+            .status
+            .success());
+    }
+    let listed = invoke(home, &["skills", "list", "hp"]);
+    assert!(listed.status.success());
+    assert!(String::from_utf8_lossy(&listed.stdout).contains("No skills installed"));
+    assert_eq!(
+        fs::read_to_string(outside.join("SKILL.md")).unwrap(),
+        "untouched"
+    );
 }
 
 #[test]
@@ -912,6 +1651,104 @@ fn inspection_commands_display_tables() {
         }
         assert!(text.contains("auth unverified"), "{text}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn apps_lists_profile_applications_and_clean_removes_selected_directories() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["create", "hp"]).status.success());
+    let containers = data(home, "hp").join("containers");
+    fs::create_dir_all(containers.join("storage")).unwrap();
+    fs::write(containers.join("storage/blob"), vec![0; 2048]).unwrap();
+    fs::set_permissions(
+        containers.join("storage"),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    let data_opencode = data(home, "hp").join("opencode");
+    fs::create_dir(&data_opencode).unwrap();
+    let cache_opencode = home.join("cache/opencode-profile/profiles/hp/opencode");
+    fs::create_dir_all(&cache_opencode).unwrap();
+
+    let listed = invoke(home, &["apps", "hp"]);
+    assert!(listed.status.success());
+    let text = String::from_utf8(listed.stdout.clone()).unwrap();
+    for value in [
+        "Root",
+        "Application",
+        "Size",
+        "containers",
+        "2.0 KiB",
+        "opencode",
+        "cache",
+    ] {
+        assert!(text.contains(value), "missing {value} in:\n{text}");
+    }
+    let prefixed = invoke(home, &["hp", "apps"]);
+    assert!(prefixed.status.success());
+    assert_eq!(prefixed.stdout, listed.stdout);
+    assert!(!invoke(home, &["apps", "missing"]).status.success());
+
+    assert!(!invoke(home, &["clean", "hp"]).status.success());
+    let partial = invoke(
+        home,
+        &[
+            "clean",
+            "hp",
+            "--data",
+            "containers",
+            "--cache",
+            "not-installed",
+            "--yes",
+        ],
+    );
+    assert!(!partial.status.success());
+    assert!(containers.is_dir());
+    let dry = invoke(home, &["hp", "clean", "--data", "containers"]);
+    assert!(dry.status.success());
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("would remove"));
+    assert!(containers.is_dir());
+    let cleaned = invoke(home, &["clean", "hp", "--data", "containers", "--yes"]);
+    assert!(cleaned.status.success());
+    assert!(!containers.exists());
+    assert!(data_opencode.is_dir());
+    assert!(
+        !invoke(home, &["clean", "hp", "--data", "containers", "--yes"])
+            .status
+            .success()
+    );
+    assert!(!invoke(home, &["clean", "hp", "--data", "../escape"])
+        .status
+        .success());
+
+    let outside = home.join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, data(home, "hp").join("linked")).unwrap();
+    assert!(!invoke(home, &["clean", "hp", "--data", "linked", "--yes"])
+        .status
+        .success());
+    assert!(outside.is_dir());
+    fs::remove_file(data(home, "hp").join("linked")).unwrap();
+
+    let cleaned_cache = invoke(home, &["clean", "hp", "--cache", "opencode", "--yes"]);
+    assert!(cleaned_cache.status.success());
+    assert!(!cache_opencode.exists());
+}
+
+#[test]
+fn profile_first_order_works_for_create_clone_and_remove() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path();
+    assert!(invoke(home, &["hp", "create"]).status.success());
+    assert!(config(home, "hp").is_dir());
+    assert!(invoke(home, &["hp", "clone", "work"]).status.success());
+    assert!(config(home, "work").is_dir());
+    assert!(invoke(home, &["hp", "remove", "--yes"]).status.success());
+    assert!(!config(home, "hp").exists());
+    assert!(config(home, "work").is_dir());
 }
 
 #[test]

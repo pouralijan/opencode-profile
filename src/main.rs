@@ -6,6 +6,7 @@ mod desktop;
 mod output;
 mod process;
 mod profile;
+mod profile_env;
 mod service;
 mod skills;
 
@@ -28,6 +29,7 @@ const COMMANDS: &[&str] = &[
     "desktop",
     "service",
     "exec",
+    "env",
     "skills",
     "xdg-ignore",
     "clone",
@@ -45,6 +47,7 @@ const PROFILE_COMMANDS: &[&str] = &[
     "desktop",
     "service",
     "exec",
+    "env",
     "skills",
     "xdg-ignore",
     "clone",
@@ -114,6 +117,7 @@ mod tests {
             "desktop",
             "service",
             "exec",
+            "env",
             "skills",
             "xdg-ignore",
             "clone",

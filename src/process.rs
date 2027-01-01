@@ -82,7 +82,7 @@ pub(crate) fn run(profile: &Profile, args: Vec<String>) -> Result<i32> {
         args.splice(position..position, ["--server".to_owned(), url]);
         command
     } else {
-        profile_command(profile, "opencode")?
+        child_command(profile, "opencode", ChildPurpose::Runtime)?
     };
     command.args(args);
     launch(&mut command).context("Failed to launch opencode; is it installed and in PATH?")
@@ -140,18 +140,35 @@ pub(crate) fn exec(profile: &Profile, args: Vec<String>) -> Result<i32> {
         let (shell, flag) = ("sh", "-c");
         #[cfg(not(unix))]
         let (shell, flag) = ("cmd.exe", "/C");
-        let mut command = profile_command(profile, shell)?;
+        let mut command = child_command(profile, shell, ChildPurpose::Runtime)?;
         command.args([flag, &args[0]]);
         command
     } else {
-        let mut command = profile_command(profile, &args[0])?;
+        let mut command = child_command(profile, &args[0], ChildPurpose::Runtime)?;
         command.args(&args[1..]);
         command
     };
     launch(&mut command).context("Failed to execute command in profile environment")
 }
 
-pub(crate) fn profile_command(profile: &Profile, program: &str) -> Result<Command> {
+pub(crate) enum ChildPurpose {
+    Runtime,
+    ServiceStart,
+    ServiceControl,
+    SkillsInstaller,
+}
+
+pub(crate) fn child_command(
+    profile: &Profile,
+    program: &str,
+    purpose: ChildPurpose,
+) -> Result<Command> {
+    let vars = match purpose {
+        ChildPurpose::Runtime | ChildPurpose::ServiceStart => {
+            Some(crate::profile_env::load(profile)?)
+        }
+        ChildPurpose::ServiceControl | ChildPurpose::SkillsInstaller => None,
+    };
     profile.require_config()?;
     for path in [
         &profile.data,
@@ -198,6 +215,9 @@ pub(crate) fn profile_command(profile: &Profile, program: &str) -> Result<Comman
         }
         #[cfg(not(unix))]
         bail!("xdg_ignore profile setting is only supported on Unix");
+    }
+    if let Some(vars) = vars {
+        command.envs(vars);
     }
     Ok(command)
 }

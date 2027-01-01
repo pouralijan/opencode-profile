@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
     version,
     about = "Manage isolated OpenCode profiles and run commands in their environment",
     long_about = "Manage independent OpenCode config, data, state, and cache directories.\nUse run to reuse one persistent native service per profile; use service\nto manage its lifecycle and exec as an unmanaged escape hatch.\nNeither command is a filesystem or network sandbox.",
-    after_help = "Examples:\n  opencode-profile create hp\n  opencode-profile run hp\n  opencode-profile hp run\n  opencode-profile hp skills show\n  opencode-profile run hp -- auth login\n  opencode-profile exec hp \"bunx oh-my-opencode-slim@latest install --no-tui --background-subagents=no\"\n\nA profile name may precede any profile-scoped command: create, show, apps,\nclean, run, desktop, service, exec, skills, xdg-ignore, clone, or remove.\nUse 'opencode-profile <COMMAND> --help' for command details."
+    after_help = "Examples:\n  opencode-profile create hp\n  opencode-profile run hp\n  opencode-profile hp run\n  opencode-profile hp skills show\n  opencode-profile run hp -- auth login\n  opencode-profile exec hp \"bunx oh-my-opencode-slim@latest install --no-tui --background-subagents=no\"\n\nA profile name may precede any profile-scoped command: create, show, apps,\nclean, run, desktop, service, exec, env, skills, xdg-ignore, clone, or remove.\nUse 'opencode-profile <COMMAND> --help' for command details."
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -122,10 +122,20 @@ pub(crate) enum Action {
         )]
         args: Vec<String>,
     },
+    /// Manage variables in the profile's .env file.
+    #[command(
+        after_help = "Examples:\n  opencode-profile env hp list\n  opencode-profile hp env add OPENCODE_ENABLE_EXA 1\n  opencode-profile env hp add API_TOKEN < /path/to/private/token\n  opencode-profile hp env remove API_TOKEN\n\nList prints names only. Restart the profile service to pick up .env changes."
+    )]
+    Env {
+        /// Existing profile name.
+        name: String,
+        #[command(subcommand)]
+        action: EnvAction,
+    },
     /// Manage profile-local skills.
     #[command(
-        long_about = "Manage profile-local skills. Add and update run the official skills.sh\ninstaller with the profile's home, then move the copied skills into the\nprofile's own skills source. COLLECTION is OWNER (meaning OWNER/skills) or\nOWNER/REPO; it defaults to mattpocock. They require Node.js (npx) and\nnetwork access. Show and remove work offline; remove only deletes the\nmanaged collection.",
-        after_help = "Examples:\n  opencode-profile skills hp show\n  opencode-profile skills hp add mattpocock\n  opencode-profile skills hp add owner/repo\n  opencode-profile skills hp update mattpocock\n  opencode-profile skills hp remove mattpocock\n\nThe older order (skills add|remove|list|update PROFILE [COLLECTION]) and\nlegacy alias (skills PROFILE, meaning add mattpocock) are also accepted."
+        long_about = "Manage profile-local skills. Pass only PROFILE to see the supported\ncollections (mattpocock and RTK) and their installation status. Use show\nto list individual installed skills. Install and uninstall take a collection\nname. Remote OWNER and OWNER/REPO collections need Node.js (npx) and\nnetwork access to install or update. RTK is bundled and installs offline.",
+        after_help = "Examples:\n  opencode-profile skills hp\n  opencode-profile skills hp install mattpocock\n  opencode-profile skills hp install RTK\n  opencode-profile skills hp show\n  opencode-profile skills hp update mattpocock\n  opencode-profile skills hp uninstall RTK\n\nAction-first order (skills ACTION PROFILE [COLLECTION]) is also accepted."
     )]
     Skills {
         /// PROFILE ACTION [COLLECTION]; e.g. hp add mattpocock or hp show.
@@ -173,6 +183,21 @@ pub(crate) enum Action {
     },
     /// Show OpenCode's location, profile roots, and readiness (not authentication).
     Doctor,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum EnvAction {
+    /// List saved variable names without showing their values.
+    List,
+    /// Add or replace a variable.
+    Add {
+        key: String,
+        /// Omit to read a UTF-8 value from redirected or piped stdin.
+        #[arg(allow_hyphen_values = true)]
+        value: Option<String>,
+    },
+    /// Remove a saved variable.
+    Remove { key: String },
 }
 
 #[derive(Subcommand)]

@@ -1,12 +1,14 @@
-use crate::cli::{Action, Cli, XdgIgnoreAction};
+use crate::cli::{Action, Cli, EnvAction, XdgIgnoreAction};
 use crate::output::{print_output, print_profiles, print_table, print_table_three};
 use crate::process::{exec, run};
 use crate::profile::{Profile, Roots};
-use anyhow::{bail, Context, Result};
+use crate::profile_env;
+use anyhow::{bail, Result};
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::io::{self, IsTerminal, Read, Write};
+
+mod app_dirs;
 
 pub(crate) fn execute(cli: Cli) -> Result<i32> {
     let roots = Roots::new()?;
@@ -77,11 +79,12 @@ pub(crate) fn execute(cli: Cli) -> Result<i32> {
                 bail!("Profile '{name}' not found");
             }
             clean(
+                &profile,
                 &[
-                    ("data", &profile.data, &data),
-                    ("cache", &profile.cache, &cache),
-                    ("state", &profile.state, &state),
-                    ("config", &profile.config, &config),
+                    (app_dirs::Root::Data, &data),
+                    (app_dirs::Root::Cache, &cache),
+                    (app_dirs::Root::State, &state),
+                    (app_dirs::Root::Config, &config),
                 ],
                 yes,
             )?;
@@ -93,6 +96,7 @@ pub(crate) fn execute(cli: Cli) -> Result<i32> {
             experimental_auto_add: _,
         } => return crate::process::desktop(&roots.profile(&name)?, !manual),
         Action::Exec { name, args } => return exec(&roots.profile(&name)?, args),
+        Action::Env { name, action } => profile_env_command(&roots.profile(&name)?, action)?,
         Action::Skills { args } => crate::skills::command(&roots, &args)?,
         Action::XdgIgnore { name, action } => {
             let profile = roots.profile(&name)?;
@@ -171,53 +175,6 @@ pub(crate) fn execute(cli: Cli) -> Result<i32> {
     Ok(0)
 }
 
-fn safe_profile_root(label: &str, path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            bail!("Refusing unsafe profile {label} root: {}", path.display());
-        }
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
-}
-
-fn validate_app_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 128
-        || name == "."
-        || name == ".."
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
-    {
-        bail!("Invalid application name: {name:?}");
-    }
-    Ok(())
-}
-
-fn dir_size(path: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(path) else {
-        return 0;
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                return 0;
-            };
-            if meta.file_type().is_dir() {
-                dir_size(&path)
-            } else if meta.file_type().is_file() {
-                meta.len()
-            } else {
-                0
-            }
-        })
-        .sum()
-}
-
 fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
     if bytes < 1024 {
@@ -233,108 +190,63 @@ fn human_size(bytes: u64) -> String {
 }
 
 fn print_apps(profile: &Profile) -> Result<()> {
-    let roots = [
-        ("config", &profile.config),
-        ("data", &profile.data),
-        ("state", &profile.state),
-        ("cache", &profile.cache),
-    ];
-    let mut entries = Vec::new();
-    for (label, root) in roots {
-        if !safe_profile_root(label, root)? {
-            continue;
-        }
-        for entry in fs::read_dir(root)? {
-            let entry = entry?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            entries.push((label, name.to_string(), dir_size(&path)));
-        }
-    }
-    entries.sort_by(|a, b| {
-        b.2.cmp(&a.2)
-            .then_with(|| a.0.cmp(b.0))
-            .then_with(|| a.1.cmp(&b.1))
-    });
-    let rows = entries
-        .iter()
-        .map(|(root, app, size)| [root.to_string(), app.clone(), human_size(*size)])
+    let rows = app_dirs::list(profile)?
+        .into_iter()
+        .map(|(root, app, size)| [root.to_string(), app, human_size(size)])
         .collect();
     print_table_three(["Root", "Application", "Size"], rows);
     Ok(())
 }
 
-fn clean(selections: &[(&str, &std::path::Path, &Vec<String>)], yes: bool) -> Result<()> {
-    let mut targets = Vec::new();
-    for (label, root, apps) in selections {
-        if apps.is_empty() {
-            continue;
-        }
-        if !safe_profile_root(label, root)? {
-            bail!("Profile {} root not found: {}", label, root.display());
-        }
-        for app in *apps {
-            validate_app_name(app)?;
-            let path = root.join(app);
-            match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                    bail!("Refusing unsafe application directory: {}", path.display());
-                }
-                Ok(_) => targets.push((*label, app.as_str(), path)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    bail!("Application '{app}' not found under profile {label} root");
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-    if targets.is_empty() {
-        bail!("Select at least one --data, --cache, --state, or --config application");
-    }
-    if !yes {
-        print_table_three(
-            ["Root", "Application", "Action"],
-            targets
-                .iter()
-                .map(|(root, app, _)| {
-                    [
-                        (*root).to_string(),
-                        (*app).to_string(),
-                        "○ would remove".to_string(),
-                    ]
-                })
-                .collect(),
-        );
-        return Ok(());
-    }
-    for (_, _, path) in &targets {
-        remove_tree(path).with_context(|| {
-            format!(
-                "Removing {}. If a tool uses subordinate UIDs (for example rootless Podman containers), run its reset command (for example `podman system reset --force` inside the profile environment) before cleaning",
-                path.display()
-            )
-        })?;
-    }
+fn clean(profile: &Profile, selections: &[(app_dirs::Root, &[String])], yes: bool) -> Result<()> {
+    let targets = app_dirs::clean(profile, selections, yes)?;
+    let action = if yes {
+        "✓ removed"
+    } else {
+        "○ would remove"
+    };
     print_table_three(
         ["Root", "Application", "Action"],
         targets
-            .iter()
-            .map(|(root, app, _)| {
-                [
-                    (*root).to_string(),
-                    (*app).to_string(),
-                    "✓ removed".to_string(),
-                ]
-            })
+            .into_iter()
+            .map(|(root, app)| [root.to_string(), app.to_string(), action.to_string()])
             .collect(),
     );
+    Ok(())
+}
+
+fn profile_env_command(profile: &Profile, action: EnvAction) -> Result<()> {
+    match action {
+        EnvAction::List => {
+            for key in profile_env::load(profile)?.into_keys() {
+                println!("{key}");
+            }
+        }
+        EnvAction::Add { key, value } => {
+            let value = match value {
+                Some(value) => value,
+                None => {
+                    profile.require_config()?;
+                    let mut value = String::new();
+                    let stdin = io::stdin();
+                    if stdin.is_terminal() || stdin.lock().read_to_string(&mut value)? == 0 {
+                        bail!("Supply VALUE or provide a value on redirected stdin");
+                    }
+                    if let Some(line) = value.strip_suffix('\n') {
+                        value.truncate(line.strip_suffix('\r').unwrap_or(line).len());
+                    }
+                    value
+                }
+            };
+            profile_env::set(profile, &key, &value)?;
+            print_output(&format!("✓ Set {key}"));
+        }
+        EnvAction::Remove { key } => {
+            if profile_env::remove(profile, &key)? {
+                print_output(&format!("✓ Removed {key}"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -401,31 +313,4 @@ fn xdg_ignore(profile: &Profile, action: Option<XdgIgnoreAction>) -> Result<()> 
         }
     }
     Ok(())
-}
-
-fn remove_tree(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fn unlock(path: &Path) -> Result<()> {
-            let meta = fs::symlink_metadata(path)
-                .with_context(|| format!("Inspecting {}", path.display()))?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Ok(());
-            }
-            let mode = meta.permissions().mode();
-            if mode & 0o700 != 0o700 {
-                fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))
-                    .with_context(|| format!("Unlocking {}", path.display()))?;
-            }
-            for entry in
-                fs::read_dir(path).with_context(|| format!("Reading {}", path.display()))?
-            {
-                unlock(&entry?.path())?;
-            }
-            Ok(())
-        }
-        unlock(path)?;
-    }
-    fs::remove_dir_all(path).with_context(|| format!("Deleting {}", path.display()))
 }
